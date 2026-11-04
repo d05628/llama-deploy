@@ -6,21 +6,39 @@ import run
 import strata_engine
 
 
-GPUS = [{"index": 0, "name": "RTX 3060 Ti", "vram_free_mb": 8024},
-        {"index": 1, "name": "RTX 5060 Ti", "vram_free_mb": 15057}]
+GPUS = [{"index": 0, "name": "RTX 3060 Ti", "vram_mb": 8192, "vram_free_mb": 8024},
+        {"index": 1, "name": "RTX 5060 Ti", "vram_mb": 16311, "vram_free_mb": 15057}]
 
 
 class StrataLaunchTests(unittest.TestCase):
-    def test_main_card_is_the_one_with_most_free_memory(self):
+    def test_main_card_is_the_biggest_one(self):
         self.assertEqual(strata_engine.gpu_roles(GPUS), "1=main,0=helper")
         # a nearly full card is left out instead of over-committing it
         busy = [dict(GPUS[0], vram_free_mb=900), GPUS[1]]
         self.assertEqual(strata_engine.gpu_roles(busy), "1=main,0=off")
         self.assertEqual(strata_engine.gpu_roles(GPUS[1:]), "")
+        # the 16GB card briefly busy (a server still unloading) must not hand main to the 8GB one
+        unloading = [GPUS[0], dict(GPUS[1], vram_free_mb=600)]
+        self.assertEqual(strata_engine.gpu_roles(unloading), "1=main,0=helper")
+
+    def test_main_card_that_drives_a_display_keeps_memory_for_the_desktop(self):
+        def reserve(displays):
+            args = strata_engine.launch_args({}, Path("m.gguf"), False, GPUS, displays=displays)
+            return [a for a in args if a.startswith("vram-reserve-mib=")]
+        self.assertEqual(reserve({1}), [f"vram-reserve-mib={strata_engine.DISPLAY_RESERVE_MIB}"])
+        self.assertEqual(reserve({0}), [])
+        self.assertEqual(reserve(set()), [])
+
+    def test_display_query_reads_nvidia_smi(self):
+        out = mock.Mock(stdout="0, Disabled\n1, Enabled\n")
+        with mock.patch("subprocess.run", return_value=out):
+            self.assertEqual(strata_engine.display_gpus(), {1})
+        with mock.patch("subprocess.run", side_effect=OSError):
+            self.assertEqual(strata_engine.display_gpus(), set())
 
     def test_launch_uses_existing_files_local_access_and_configured_port(self):
         cfg = {"server": {"port": 8080, "ctx_size": 0}}
-        args = strata_engine.launch_args(cfg, Path("m.gguf"), False, GPUS)
+        args = strata_engine.launch_args(cfg, Path("m.gguf"), False, GPUS, displays=set())
         def value(flag):
             return args[args.index(flag) + 1]
         self.assertEqual(value("--model-path"), "m.gguf")
@@ -33,7 +51,7 @@ class StrataLaunchTests(unittest.TestCase):
         self.assertEqual(Path(args[1]).name, "strata.py")
 
     def test_vision_runs_on_the_gpu_and_context_follows_the_server_setting(self):
-        args = strata_engine.launch_args({"server": {"ctx_size": 32768}}, Path("m.gguf"), True, GPUS)
+        args = strata_engine.launch_args({"server": {"ctx_size": 32768}}, Path("m.gguf"), True, GPUS, displays=set())
         self.assertEqual(args[args.index("--vision") + 1], "gpu")
         self.assertEqual(args[args.index("--context") + 1], "32768")
 

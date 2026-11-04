@@ -32,6 +32,8 @@ CONTROL_SHA256 = "9efdd6139e0eaab90fc4d8e431ac149ccda5aa3e4ca7e27549489699425094
 DEFAULT_CONTEXT = 65536
 # A helper card needs room for its expert share beyond Strata's own 512 MiB allowance.
 HELPER_MIN_FREE_MB = 2048
+# Main-card memory kept free when that card also drives a display (Strata's own default is 700).
+DISPLAY_RESERVE_MIB = 1536
 
 
 def available() -> bool:
@@ -103,12 +105,19 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def main_gpu(gpus: list):
+    """The biggest card; free memory only breaks ties. Picking by free memory alone made the 8GB card
+    main whenever the 16GB one was briefly busy (another server still unloading)."""
+    usable = [g for g in gpus if g.get("index") is not None]
+    return max(usable, key=lambda g: (g.get("vram_mb", 0), g.get("vram_free_mb", 0))) if usable else None
+
+
 def gpu_roles(gpus: list) -> str:
-    """Main = the card with the most free memory, helpers = the others that have room (nvidia-smi numbering)."""
+    """Main = the biggest card, helpers = the others that have room (nvidia-smi numbering)."""
     usable = [g for g in gpus if g.get("index") is not None]
     if len(usable) < 2:
         return ""
-    main = max(usable, key=lambda g: g.get("vram_free_mb", 0))
+    main = main_gpu(usable)
     roles = [f"{main['index']}=main"]
     for g in usable:
         if g is not main:
@@ -117,7 +126,7 @@ def gpu_roles(gpus: list) -> str:
     return ",".join(roles)
 
 
-def launch_args(cfg: dict, model: Path, vision: bool, gpus: list) -> list:
+def launch_args(cfg: dict, model: Path, vision: bool, gpus: list, displays: set = None) -> list:
     sc = cfg.get("server") or {}
     try:
         context = int(sc.get("ctx_size") or 0) or DEFAULT_CONTEXT
@@ -131,7 +140,28 @@ def launch_args(cfg: dict, model: Path, vision: bool, gpus: list) -> list:
     roles = gpu_roles(gpus)
     if roles:
         args += ["--gpu-roles", roles]
+    main = main_gpu(gpus)
+    if main is not None and main["index"] in (display_gpus() if displays is None else displays):
+        # Strata leaves ~22 MiB free on the main card. When the desktop, a browser or remote desktop on
+        # that card wants memory, Windows pages Strata's out: measured 74 -> 20 t/s with 1 GB taken,
+        # 66 -> 58 t/s with this reserve.
+        args += ["--set", f"vram-reserve-mib={DISPLAY_RESERVE_MIB}"]
     return command(*args)
+
+
+def display_gpus() -> set:
+    """nvidia-smi indexes of the cards that drive a display."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=index,display_active", "--format=csv,noheader"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    found = set()
+    for line in (r.stdout or "").splitlines():
+        index, _, state = line.partition(",")
+        if index.strip().isdigit() and state.strip().lower() == "enabled":
+            found.add(int(index))
+    return found
 
 
 def status(port: int, timeout: float = 2.0) -> dict:

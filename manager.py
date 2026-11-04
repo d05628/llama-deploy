@@ -4231,7 +4231,9 @@ async function pollStatus(){
     '<span class="status-dot '+(st.server_running?'green':'red')+'"></span> '+
     '<strong>'+(st.server_running?'运行中':'未运行')+'</strong>'+
     (st.server_pid?' (PID:'+st.server_pid+')':'')+
-    (st.server_running?'<br><a href="http://localhost:'+st.port+'" target="_blank">🌐 打开 Web UI →</a>':'')+
+    // Strata 用 127.0.0.1：llama.cpp 的网页是 PWA（llama-ui），它的 Service Worker 留在 localhost:端口 上，
+    // 换成 Strata 后浏览器仍从缓存打开 llama.cpp 页面。两个引擎分开用不同的地址就互不干扰。
+    (st.server_running?'<br><a href="http://'+(st.server_engine==='strata'?'127.0.0.1':'localhost')+':'+st.port+'" target="_blank">🌐 打开 '+(st.server_engine==='strata'?'Strata 网页':'Web UI')+' →</a>':'')+
     '</div><div><span style="color:var(--text3)">模型</span><br>'+
     '<span class="status-dot '+modelDot+'"></span> '+esc(modelText)+
     '</div><div><span style="color:var(--text3)">视觉模块</span><br>'+

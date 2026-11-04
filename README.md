@@ -314,6 +314,7 @@ python run.py status
 - **内存**：专家约 47GB（IQ3_XXS）会读进内存常驻，64GB 机器运行时请少开其他大程序。
 - **看图**：在 GPU 上运行。它的 CPU 版看图模块在 Ryzen 5600 上启动即崩溃（0xC0000005），因此不使用。
 - **访问范围**：Strata 只监听本机；局域网设备请通过兼容网关（默认 11434）访问。
+- **网页**：Strata 有自己的聊天页（标题 Strata），管理器的链接指向 `http://127.0.0.1:端口`。如果打开后标题是 llama-ui，那是以前 llama.cpp 网页的 Service Worker 缓存，在浏览器的 `edge://serviceworker-internals` / `chrome://serviceworker-internals` 里注销 `localhost:8080` 即可。
 
 同一台机器（RTX 5060 Ti + 3060 Ti，DDR4-3200）、同一个 IQ3_XXS 模型、64K 上下文实测：
 

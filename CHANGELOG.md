@@ -30,6 +30,7 @@
 
 ### 修复
 
+- **换成 Strata 后「打开 Web UI」仍是 llama.cpp 的页面（标题 llama-ui）**：llama.cpp 的网页是 PWA，它的 Service Worker 留在 `localhost:端口`，换引擎后浏览器继续从缓存打开旧页面。Strata 运行时链接改用 `127.0.0.1`。已经遇到的可在 `edge://serviceworker-internals`（或 `chrome://…`）里注销 `localhost:8080` 的那一项。
 - **Strata 用着用着变得很慢（约 17 tok/s）**：主卡同时接着显示器时，Strata 默认只给它留约 700MB，实际只剩约 20MB；桌面、浏览器、远程桌面一要显存，Windows 就把 Strata 的显存换到系统内存。实测主卡被占 1GB 时 74 → 20 tok/s。现在主卡接显示器时预留 1536MB（`vram-reserve-mib`）：平时 72 → 66 tok/s，被占 1GB 时仍有 57 tok/s。主卡也改为选显存总量最大的卡（空闲显存只用来比较同样大的卡），不会因为大卡暂时被占用就让 PCIe x4 上的小卡当主卡。
 - **一键升级 Strata 报 `SSL: UNEXPECTED_EOF_WHILE_READING`**：有的网络会掐断 Python（OpenSSL）发起的 TLS 握手，而放行 Windows 自带的 TLS（Schannel）；Strata 用 Python 下载，于是读不到 GitHub 上的更新源。现在先用 curl（Schannel）把签名更新源和本机需要的安装包取到 `engines/strata-feed`，按更新源里的 SHA-256 核对后交给 `strata update --feed <文件夹>`，签名仍由 Strata 校验；取不到时退回 Strata 自己下载，读不到更新源时重试，并依次尝试配置的镜像、GitHub 和内置的 gh-proxy.com。内置镜像只用于 Strata（更新源有签名、安装包哈希固定），不写进 `download.github_mirror`，因为 llama.cpp 经镜像下载不校验哈希。实测从 0.1.50 / 0.1.53 升级到引擎与控制程序 0.1.54 成功；同一时间对比两个引擎，IQ3_XXS 吐字 44.0 / 45.3 tok/s，没有退步。
 - **多卡时 agent 模式不再无条件关掉 MTP**：agent 模式原先总是换成 ngram + q4 KV，这是为单张 16GB 卡

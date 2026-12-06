@@ -119,6 +119,30 @@ class StrataUpdateRetryTests(unittest.TestCase):
         rc, calls = self.run_update([("test start failed, kept 0.1.50\n", 3)])
         self.assertEqual((rc, len(calls)), (3, 1))
 
+    def test_absolute_package_uses_the_remote_signed_feed(self):
+        import json
+        import tempfile
+
+        package_url = ("https://github.com/Niko1221/Strata/releases/download/v0.2.25/"
+                       "strata-engine-0.1.73-windows-x86_64-cuda-cuda13.tar.gz")
+        plan = {"ok": True, "engine": {"installed": {"version": "0.1.62"},
+                                       "offered": {"version": "0.1.73", "url": package_url}}}
+
+        def fetch(cfg, name, dest, sha256="", say=print):
+            self.assertIn(name, ("strata-feed.json", "strata-feed.json.sig"))
+            dest.write_text(json.dumps({}), encoding="utf-8")
+            return True
+
+        proc = mock.Mock(stdout=iter(()), wait=mock.Mock(return_value=0))
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(strata_engine, "FEED_DIR", Path(tmp)), \
+                mock.patch.object(strata_engine, "fetch_release_file", side_effect=fetch), \
+                mock.patch.object(strata_engine, "_check", return_value=plan), \
+                mock.patch("subprocess.Popen", return_value=proc) as popen:
+            self.assertEqual(strata_engine.update({}, say=lambda *_: None), 0)
+        args = popen.call_args.args[0]
+        self.assertEqual(args[args.index("--feed") + 1], strata_engine.FEED_URL)
+
     def test_configured_github_mirror_is_tried_first(self):
         cfg = {"download": {"github_mirror": "https://ghproxy.example/"}}
         self.assertEqual(strata_engine.feed_urls(cfg)[:2],
@@ -169,6 +193,26 @@ class StrataStagedFeedTests(unittest.TestCase):
 
 
 class EngineSelectionTests(unittest.TestCase):
+    def test_balanced_launch_uses_native_weights_ple_and_requested_drafter(self):
+        model = Path("models/Qwen4-35B-A3B-Balanced.strata")
+        cfg = {"server": {"qwen4_drafting": "on", "ctx_size": 65536}}
+        args = strata_engine.launch_args(cfg, model, True, [])
+        for option, expected in {"--family": "qwen4-35b-a3b", "--model": "balanced",
+                                 "--model-path": str(model), "--ple": "q4", "--vision": "gpu",
+                                 "--context": "65536", "--drafting": "mtp"}.items():
+            self.assertEqual(args[args.index(option) + 1], expected)
+
+    def test_qwen4_gguf_enables_its_image_encoder(self):
+        model = Path("models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+        cfg = {"server": {"engine": "strata"}, "model": {"model_file": model.name}}
+        with mock.patch.object(run, "resolve_model", return_value=model), mock.patch.object(strata_engine, "available", return_value=True):
+            self.assertEqual(run.strata_model(cfg), model)
+        args = strata_engine.launch_args(cfg, model, True, [])
+        self.assertEqual(args[args.index("--family") + 1], "qwen4-35b-a3b")
+        self.assertEqual(args[args.index("--vision") + 1], "cpu")
+        self.assertEqual(args[args.index("--context") + 1], "131072")
+        self.assertEqual(Path(args[args.index("--model-path") + 1]), model.parent)
+
     def pick(self, engine, flash_next=True, available=True):
         cfg = {"server": {"engine": engine}, "model": {"model_file": "m.gguf"}}
         with mock.patch.object(run, "resolve_model", return_value=Path("m.gguf")), \

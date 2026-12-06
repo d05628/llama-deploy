@@ -54,7 +54,7 @@ from pathlib import Path
 #  常量
 # ============================================================
 
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 BASE_DIR = Path(__file__).parent.resolve()
 CONFIG_FILE = BASE_DIR / "config.jsonc"
 PID_FILE = BASE_DIR / ".llama-server.pid"
@@ -136,7 +136,8 @@ def default_config():
         "server": {
             "host": "0.0.0.0",
             "port": 8080,
-            "engine": "llama.cpp",  # 或 "strata"：仅对 Qwen3.8 Flash-Next 生效
+            "engine": "llama.cpp",
+            "qwen4_drafting": "auto",
             "threads": 0,         # 0 = run.py 自动计算（物理核数）
             "ctx_size": 0,
             "enable_thinking": False,
@@ -847,6 +848,67 @@ class ModelSource:
         raise NotImplementedError
 
 
+STRATA_NATIVE_REPO = "strata-engine/Qwen4-35B-A3B-Strata"
+STRATA_IQ4_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+STRATA_IQ4_FILE = "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+STRATA_NATIVE_PACKS = {
+    f"Qwen4-35B-A3B-{tier}.strata": (tier, weight_gb, vram_gb)
+    for tier, weight_gb, vram_gb in (("Compact", 11.49, 12), ("Balanced", 22.64, 24), ("Ultra", 28.08, 32))
+}
+
+
+def configure_strata_qwen4(cfg: dict, filename: str) -> None:
+    """Set the Qwen4 engine and remove stale files associated with the previous model."""
+    native = filename in STRATA_NATIVE_PACKS
+    model = cfg.setdefault("model", {})
+    old_repo = model.get("repo_id")
+    old_mmproj = model.get("mmproj_file")
+    if old_repo and old_mmproj:
+        model.setdefault("mmproj_map", {})[old_repo] = old_mmproj
+    model.update(
+        repo_id=STRATA_NATIVE_REPO if native else STRATA_IQ4_REPO,
+        source="huggingface", model_file=filename, mmproj_file="",
+    )
+    for key in ("model_repo_file", "model_size", "model_download_url", "shard_files",
+                "shard_count", "shard_file_sizes", "shard_download_urls", "mmproj_repo_file",
+                "mmproj_size", "mmproj_download_url"):
+        model.pop(key, None)
+    cfg.setdefault("server", {})["engine"] = "strata"
+
+
+class StrataSource(ModelSource):
+    """Catalog of Qwen4 builds integrated with this manager."""
+
+    def search(self, query: str, limit: int = 20) -> list:
+        terms = re.findall(r"[a-z0-9]+", query.casefold())
+        entries = (
+            (STRATA_NATIVE_REPO, "compact balanced ultra native strata"),
+            (STRATA_IQ4_REPO, "strata ud-iq4_xs"),
+        )
+        return [
+            {"id": repo, "author": repo.split("/")[0], "source": "strata", "tags": ["strata"]}
+            for repo, keywords in entries
+            if terms and all(term in f"{repo} {keywords}".casefold() for term in terms)
+        ][:limit]
+
+    def list_files(self, repo_id: str) -> list:
+        if repo_id == STRATA_NATIVE_REPO:
+            return [
+                {"filename": filename, "quant": tier, "size_gb": weight_gb,
+                 "strata_native": True,
+                 "strata_note": f"官方建议 {vram_gb} GB 显存 · 权重 {weight_gb:.2f} GB + PLE-Q4 11.52 GB"}
+                for filename, (tier, weight_gb, vram_gb) in STRATA_NATIVE_PACKS.items()
+            ]
+        if repo_id != STRATA_IQ4_REPO:
+            return []
+        return [{
+            "filename": STRATA_IQ4_FILE,
+            "quant": "UD-IQ4_XS",
+            "shard_count": 2,
+            "strata_note": "Strata 0.2.28 支持图文输入，可设置 MTP 草稿加速",
+        }]
+
+
 class HuggingFaceSource(ModelSource):
     def __init__(self, mirror: str = ""):
         self.base = (mirror or "https://huggingface.co").rstrip("/")
@@ -1391,6 +1453,7 @@ def get_source(name: str, config: dict = None) -> ModelSource:
     mirror = config.get("download", {}).get("hf_mirror", "")
 
     source_map = {
+        "strata":           StrataSource,
         "modelscope":       ModelScopeSource,
         "ollama":           OllamaLibrarySource,
         "gguf":             OllamaLibrarySource,    # 兼容旧名称
@@ -1571,7 +1634,15 @@ class DeployManager:
         return {"status": "ok", "message": start_message}
 
     def start_deploy(self):
-        """启动一键部署任务（后台线程执行 deploy.py）"""
+        """按所选模型启动后台部署任务。"""
+        cfg = parse_jsonc(CONFIG_FILE) if CONFIG_FILE.exists() else default_config()
+        filename = local_model_name(cfg.get("model", {}).get("model_file", ""))
+        uses_strata = cfg.get("server", {}).get("engine") == "strata"
+        if filename in STRATA_NATIVE_PACKS or (uses_strata and strata_engine.is_qwen4_iq4(Path(filename))):
+            return self._start_task(
+                [sys.executable, str(BASE_DIR / "strata_engine.py"), "prepare-qwen4"],
+                "正在准备 Strata Qwen4 权重和配套文件",
+            )
         return self._start_task(
             [sys.executable, str(BASE_DIR / "deploy.py")],
             "部署已启动"
@@ -1885,6 +1956,7 @@ class DeployManager:
                 running = False
                 PID_FILE.unlink(missing_ok=True)
         engine, loading = "llama.cpp", False
+        ready = {}
         mode = read_server_mode()
         if not running and mode.get("engine") == "strata":
             ready = strata_engine.status(int(mode.get("port") or 8080))
@@ -1895,6 +1967,9 @@ class DeployManager:
         model_cfg = config.get("model", {})
         model_file = model_cfg.get("model_file", "")
         model_path = MODELS_DIR / model_file
+        if model_file and not model_path.is_file():
+            from run import resolve_model
+            model_path = resolve_model(model_path, model_cfg) or model_path
         model_exists = bool(model_file and model_path.exists())
         model_actual_size = model_path.stat().st_size if model_exists else 0
         model_expected_size = int(model_cfg.get("model_size", 0) or 0)
@@ -1921,6 +1996,11 @@ class DeployManager:
             "model_expected_size_mb": round(model_expected_size / (1024**2)) if model_expected_size else 0,
             "mmproj_deployed": mmproj_path is not None and mmproj_path.exists() and mmproj_path.stat().st_size > 1000,
             "mmproj_file": mmproj_file,
+            "strata_qwen4": config.get("server", {}).get("engine") == "strata" and (
+                model_path.name in STRATA_NATIVE_PACKS or strata_engine.is_qwen4_iq4(model_path)
+            ),
+            "strata_vision_active": engine == "strata" and bool(ready.get("images")),
+            "strata_context": ready.get("max_context") if engine == "strata" else None,
             "host": config.get("server", {}).get("host", "0.0.0.0"),
             "port": server_port,
             "lan_ips": lan_ips,
@@ -1957,10 +2037,12 @@ class DeployManager:
             output = result.stdout.decode('utf-8', errors='replace')
             err = result.stderr.decode('utf-8', errors='replace')
 
-            if result.returncode == 0 and read_server_mode().get("engine") == "strata":
+            mode = read_server_mode()
+            if result.returncode == 0 and mode.get("engine") == "strata":
                 port = parse_jsonc(CONFIG_FILE).get("server", {}).get("port", 8080)
+                vision_note = "\n当前模型使用文本模式，已关闭图片输入" if vision and not mode.get("vision") else ""
                 return {"status": "ok",
-                        "message": f"Strata 正在加载模型（首次启动会先下载引擎和草稿层）\n地址: http://localhost:{port}"}
+                        "message": f"Strata 正在加载模型（首次启动会下载引擎和准备模型文件）{vision_note}\n地址: http://localhost:{port}"}
             if result.returncode == 0 and PID_FILE.exists():
                 pid = PID_FILE.read_text().strip()
                 port = parse_jsonc(CONFIG_FILE).get("server", {}).get("port", 8080)
@@ -2066,18 +2148,20 @@ class ModelLibrary:
 
     @staticmethod
     def scan() -> list:
-        """扫描 models 目录下所有 GGUF 文件"""
+        """扫描 GGUF 和可启动的 Strata 原生包。"""
         models = []
         if not MODELS_DIR.exists():
             return models
 
-        for f in MODELS_DIR.rglob("*.gguf"):
+        for f in ModelLibrary.model_files():
+            qwen4 = strata_engine.is_qwen4_iq4(f)
+            native = STRATA_NATIVE_PACKS.get(f.name)
             # 跳过 vision 子目录中的 mmproj 文件
             is_mmproj = "mmproj" in f.name.lower()
             rel_path = f.relative_to(MODELS_DIR)
 
             # 解析量化类型
-            quant = detect_quant(f.name)
+            quant = native[0] if native else detect_quant(f.name)
 
             size = f.stat().st_size
             models.append({
@@ -2089,7 +2173,10 @@ class ModelLibrary:
                 "quant": quant,
                 "is_mmproj": is_mmproj,
                 "is_active": False,  # 下面会标记
-                "required_engine": "prism" if engines.prism_quant(f) else "upstream",
+                "required_engine": "strata" if native else
+                                   "prism" if engines.prism_quant(f) else "upstream",
+                "strata_native": bool(native),
+                "strata_vision": qwen4 or bool(native),
             })
 
         # 标记当前激活的模型
@@ -2108,6 +2195,23 @@ class ModelLibrary:
         return models
 
     @staticmethod
+    def model_files():
+        for path in (*MODELS_DIR.rglob("*.gguf"), *MODELS_DIR.rglob("*.strata")):
+            if not path.is_file():
+                continue
+            name = path.name.casefold()
+            original = MODELS_DIR / path.name
+            if path.parent == MODELS_DIR / "qwen4-35b-a3b" and original.is_file() and original.samefile(path):
+                continue
+            if path.name in STRATA_NATIVE_PACKS:
+                yield path
+            elif (path.suffix.casefold() == ".gguf"
+                  and name != "trunk40-ud-iq4_xs.gguf"
+                  and not name.startswith("qwen4-35b-a3b-ple-")
+                  and not (name.startswith("qwen4-35b-a3b-") and "-00002-of-" in name)):
+                yield path
+
+    @staticmethod
     def activate(filename: str, is_mmproj: bool = False) -> dict:
         """切换激活的模型，自动匹配 mmproj"""
         filename = local_model_name(filename)
@@ -2115,13 +2219,18 @@ class ModelLibrary:
         # 直到启动服务时才报错。
         if not safe_model_name(filename):
             return {"status": "error", "message": "非法文件名"}
-        if not any(f.name == filename for f in MODELS_DIR.rglob("*.gguf")):
+        if not any(f.name == filename for f in ModelLibrary.model_files()):
             return {"status": "error", "message": f"models/ 下找不到该文件: {filename}"}
 
         cfg = parse_jsonc(CONFIG_FILE) if CONFIG_FILE.exists() else default_config()
         model_cfg = cfg.setdefault("model", {})
         mmproj_map = model_cfg.setdefault("mmproj_map", {})
         mmproj_bindings = model_cfg.setdefault("mmproj_bindings", {})
+
+        if not is_mmproj and (filename in STRATA_NATIVE_PACKS or strata_engine.is_qwen4_iq4(Path(filename))):
+            configure_strata_qwen4(cfg, filename)
+            save_config(cfg)
+            return {"status": "ok", "message": f"✅ 已切换为: {filename}（Strata）"}
 
         if is_mmproj:
             active_model = local_model_name(model_cfg.get("model_file", ""))
@@ -2141,6 +2250,9 @@ class ModelLibrary:
             if old_repo and old_mmproj:
                 mmproj_map[old_repo] = old_mmproj
 
+            previous = model_cfg.get("model_file", "")
+            if previous in STRATA_NATIVE_PACKS or strata_engine.is_qwen4_iq4(Path(previous)):
+                cfg.setdefault("server", {})["engine"] = "llama.cpp"
             model_cfg["model_file"] = filename
             # 清除分片信息（激活单文件）
             model_cfg.pop("shard_files", None)
@@ -2191,7 +2303,7 @@ class ModelLibrary:
         # 逐个比对文件名，不用 rglob：rglob 会把 * ? [] 当通配符解析，
         # 传入 "*.gguf" 就会匹配到任意模型并删掉。
         found = None
-        for candidate in MODELS_DIR.rglob("*.gguf"):
+        for candidate in ModelLibrary.model_files():
             if candidate.name == filename:
                 found = candidate
                 break
@@ -2335,6 +2447,19 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
             new_repo = data.get("repo_id", old_repo)
 
             resp_extra = {}
+            filename = local_model_name(data.get("model_file", ""))
+            if data.get("source") == "strata":
+                if filename not in STRATA_NATIVE_PACKS and filename.casefold() != STRATA_IQ4_FILE.casefold():
+                    self._json_resp({"status": "error", "message": "请选择已接入的 Strata 模型"})
+                    return
+                configure_strata_qwen4(cfg, filename)
+                save_config(cfg)
+                self._json_resp({"status": "ok", "message": "已选择 Strata 模型，可到部署管理下载权重和配套文件"})
+                return
+            elif filename and (old_repo == STRATA_NATIVE_REPO or (
+                    cfg.get("server", {}).get("engine") == "strata"
+                    and strata_engine.is_qwen4_iq4(Path(model_cfg.get("model_file", ""))))):
+                cfg.setdefault("server", {})["engine"] = "llama.cpp"
 
             # 保存当前 repo 的 mmproj 映射（切换前先记住）
             if old_repo and old_mmproj:
@@ -2522,6 +2647,7 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
         html = HTML_PAGE.replace("__MANAGER_TOKEN__", SESSION_TOKEN).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", len(html))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
@@ -2695,6 +2821,7 @@ a{color:var(--primary);text-decoration:none}
         <div class="search-bar">
           <select id="searchSource" onchange="onSourceChange()">
             <optgroup label="🌍 国际">
+              <option value="strata">Strata</option>
               <option value="huggingface">🤗 HuggingFace</option>
               <option value="gguf">🔥 GGUF精选发布者</option>
               <option value="unsloth">⚡ Unsloth精选</option>
@@ -2714,6 +2841,7 @@ a{color:var(--primary);text-decoration:none}
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
           <span style="font-size:12px;color:var(--text3);align-self:center">快捷搜索：</span>
+          <button class="btn btn-ghost btn-sm" onclick="quickStrata()">Qwen4 Strata</button>
           <button class="btn btn-ghost btn-sm" onclick="quickSearch('qwen3')">Qwen3</button>
           <button class="btn btn-ghost btn-sm" onclick="quickSearch('deepseek')">DeepSeek</button>
           <button class="btn btn-ghost btn-sm" onclick="quickSearch('llama3')">LLaMA3</button>
@@ -2724,7 +2852,7 @@ a{color:var(--primary);text-decoration:none}
         </div>
         <div id="ramHint" class="card" style="padding:12px;margin-bottom:16px;display:none"></div>
         <div id="searchResults" class="model-list">
-          <div class="empty"><div class="icon">🔍</div>输入关键词搜索 GGUF 模型<br>
+          <div class="empty"><div class="icon">🔍</div>输入关键词搜索 GGUF 或 Strata 模型<br>
           <span style="font-size:13px;color:var(--text3)">推荐国内用户选「🪞 HF镜像」，速度更快</span></div>
         </div>
       </div>
@@ -2892,8 +3020,15 @@ a{color:var(--primary);text-decoration:none}
         </div>
         <div class="form-row">
           <div class="form-group">
-            <label class="form-label" for="cfg-ctx_size">上下文长度 (ctx_size，0=按显存自动取最大)</label>
-            <input class="form-input" id="cfg-ctx_size" type="number" value="0">
+            <label class="form-label" for="cfg-ctx_size">上下文长度（token）</label>
+            <input class="form-input" id="cfg-ctx_size" type="number" min="0" step="1" value="0" list="ctx-sizes">
+            <datalist id="ctx-sizes">
+              <option value="0">自动</option>
+              <option value="65536">64K</option>
+              <option value="131072">128K</option>
+              <option value="262144">256K</option>
+            </datalist>
+            <div class="form-hint">设置为 0 时，Strata Qwen4 使用 128K，llama.cpp 按显存自动拟合。修改后重启模型服务生效。</div>
           </div>
           <div class="form-group">
             <label class="form-label" for="cfg-reasoning_budget">思考预算 (tokens)</label>
@@ -2901,6 +3036,11 @@ a{color:var(--primary);text-decoration:none}
           </div>
         </div>
         <div class="form-row">
+          <div class="form-group">
+            <label class="form-label" for="cfg-max_tokens">命令行聊天输出预算（token）</label>
+            <input class="form-input" id="cfg-max_tokens" type="number" min="-1" step="1" value="2048">
+            <div class="form-hint">用于 llama.cpp 命令行聊天。API 输出预算由调用方设置。</div>
+          </div>
           <div class="form-group">
             <label class="form-label" for="cfg-thinking">思考模式</label>
             <div class="form-toggle" onclick="toggleSwitch('cfg-thinking')">
@@ -3004,9 +3144,16 @@ a{color:var(--primary);text-decoration:none}
             <label class="form-label" for="cfg-engine">推理引擎</label>
             <select class="form-input" id="cfg-engine">
               <option value="llama.cpp">llama.cpp（所有模型）</option>
-              <option value="strata">Strata（仅 Qwen3.8 Flash-Next，实测快约 2.3 倍）</option>
+              <option value="strata">Strata（Flash-Next / Qwen4-35B-A3B）</option>
             </select>
-            <div class="form-hint">Strata 只接管 Flash-Next，其他模型仍用 llama.cpp。首次启动会下载引擎（约 580MB）和草稿层（约 5GB），全部放在项目目录；运行时专家约 47GB 常驻内存，只监听本机，局域网请通过兼容网关访问。</div>
+            <div class="form-hint">Qwen4-35B-A3B 支持原生 Compact、Balanced、Ultra 和 UD-IQ4_XS。UD-IQ4_XS 图文输入需要 Strata 0.2.28。首次启动会下载引擎和准备模型文件。</div>
+            <label class="form-label" for="cfg-qwen4_drafting">Qwen4 MTP 草稿加速</label>
+            <select class="form-input" id="cfg-qwen4_drafting">
+              <option value="auto">自动</option>
+              <option value="on">开启</option>
+              <option value="off">关闭</option>
+            </select>
+            <div class="form-hint">应用于 Strata 的 Qwen4 模型，保存后重启模型服务生效。</div>
           </div>
         </div>
         <div class="form-row">
@@ -3059,7 +3206,7 @@ a{color:var(--primary);text-decoration:none}
         </div>
       </div>
       <div class="card">
-        <div class="card-title">🧩 推理引擎（Strata，Qwen3.8 Flash-Next）</div>
+        <div class="card-title">🧩 推理引擎（Strata）</div>
         <div id="strataContent">加载中...</div>
         <div class="form-hint">从 Strata 官方签名更新源升级引擎与控制程序；新引擎先试启动，失败自动保留当前版本。
           首次使用请在「配置」里把推理引擎选为 Strata 并启动一次服务，会自动安装。</div>
@@ -3319,6 +3466,7 @@ async function refreshDeviceRecommendations(refreshHardware){
 
 // 各源的提示文字
 var SOURCE_HINTS = {
+  'strata':      'Strata · 搜索 Qwen4 的原生档位和兼容 GGUF 量化',
   'huggingface': '🌍 HuggingFace 官方：资源最全，国内可能需要代理',
   'hf_mirror':   '🪞 HF镜像：HuggingFace 国内加速，速度快，与官方同步',
   'huggingface_mirror': '🪞 HF镜像：HuggingFace 国内加速，速度快，与官方同步',
@@ -3332,6 +3480,12 @@ function onSourceChange(){
   var src = document.getElementById('searchSource').value;
   var hint = document.getElementById('sourceHint');
   if(hint) hint.textContent = SOURCE_HINTS[src] || '';
+}
+
+function quickStrata(){
+  document.getElementById('searchSource').value='strata';
+  onSourceChange();
+  quickSearch('Qwen4');
 }
 
 function quickSearch(kw){
@@ -3352,7 +3506,7 @@ async function doSearch(){
     return m&&m.id&&m.id!=='undefined'&&String(m.id).length>1;
   });
   if(!results.length){
-    c.innerHTML='<div class="empty"><div class="icon">🔍</div>未找到相关 GGUF 模型<br>'+
+    c.innerHTML='<div class="empty"><div class="icon">🔍</div>未找到相关模型<br>'+
       '<span style="color:var(--text3)">建议换一个关键词，或切换到其他源试试</span></div>';
     return;
   }
@@ -3363,7 +3517,7 @@ async function doSearch(){
     var keyTags = (m.tags||[]).filter(function(t){
       if(typeof t!=='string') return false;
       t = t.toLowerCase();
-      return t==='gguf'||t.match(/^\d+b$/)||t.match(/^(text-generation|conversational|chat|instruct|vision)$/);
+      return (t==='gguf'||t==='strata')||t.match(/^\d+b$/)||t.match(/^(text-generation|conversational|chat|instruct|vision)$/);
     }).slice(0,5);
     var tagHtml = keyTags.map(function(t){
       var cls = t==='gguf'?'tag-green':t.match(/^\d+b$/)?'tag-yellow':'tag-blue';
@@ -3418,7 +3572,7 @@ async function showFiles(repoId, source){
   _allFiles = (data.files||[]).filter(function(f){return f&&f.filename&&!f.error});
   if(!_allFiles.length){
     document.getElementById('fileModalContent').innerHTML =
-      '<div class="empty"><div class="icon">📭</div>未找到 GGUF 文件<br>'+
+      '<div class="empty"><div class="icon">📭</div>未找到可用权重<br>'+
       '<a href="https://huggingface.co/'+repoId+'" target="_blank" class="btn btn-ghost btn-sm" style="margin-top:8px">🔗 在 HuggingFace 查看</a></div>';
     return;
   }
@@ -3524,14 +3678,14 @@ function renderFiles(files){
             (f.is_mmproj?'<span class="tag tag-blue">视觉模块</span>':'')+
           '</div>'+
           '<div class="meta" style="margin-top:4px">'+
-            (sizeGb?'<span>📦 '+sizeGb.toFixed(2)+'GB</span>':'')+
+            (sizeGb&&!f.strata_native?'<span>📦 '+sizeGb.toFixed(2)+'GB</span>':'')+
             (f.ram_estimate_gb?'<span>🧠 需约 '+f.ram_estimate_gb+'GB 内存</span>':'')+
             (f.shard_count&&f.shard_count>1?'<span>🔀 '+f.shard_count+' 分片</span>':'')+
           '</div>'+
           '<div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">'+
             '<span class="tag '+qColor+'" title="'+esc(qTip)+'">'+esc(f.quant)+'</span>'+
-            compat+
-            (f.quant&&QUANT_TIP[f.quant]?'<span style="font-size:11px;color:var(--text3)">'+esc(qTip)+'</span>':'')+
+            (f.strata_note?'<span class="tag tag-blue">'+esc(f.strata_note)+'</span>':compat)+
+            (!f.strata_note&&f.quant&&QUANT_TIP[f.quant]?'<span style="font-size:11px;color:var(--text3)">'+esc(qTip)+'</span>':'')+
           '</div>'+
         '</div>'+
       '</div>'+
@@ -3593,7 +3747,7 @@ function clearSelection(){
 async function confirmMultiSelect(){
   if(!_selectedMain && !_selectedMmproj){showToast('请先勾选文件', 5000);return;}
   var names = [_selectedMain&&_selectedMain.filename, _selectedMmproj&&_selectedMmproj.filename].filter(Boolean);
-  await applySelectedFilesForDeploy();
+  if(!await applySelectedFilesForDeploy())return;
   closeFileModal();
   if(names.length){
     showToast('已选择：'+names.join(' + ')+'，请到「部署管理」下载');
@@ -3605,7 +3759,11 @@ async function applySelectedFilesForDeploy(){
   var main = _selectedMain, mmproj = _selectedMmproj;
   // 主模型
   if(main){
-    await selectFile(_curRepo, main, _curSrc, !!mmproj);
+    var result=await selectFile(_curRepo, main, _curSrc, true);
+    if(!result||result.status!=='ok'){
+      showToast((result&&result.message)||'切换模型失败');
+      return false;
+    }
   }
   // 视觉模块（bind_mmproj 方式写入）
   if(mmproj){
@@ -3746,7 +3904,9 @@ async function refreshLibrary(){
     html+='<tr><td><div style="font-weight:500">'+esc(m.filename)+'</div>'+
       '<div style="font-size:11px;color:var(--text3)">'+esc(m.path)+'</div></td>'+
       '<td><span class="tag tag-blue">'+esc(m.quant)+'</span>'+
-      (m.required_engine==='prism'?'<br><span class="tag tag-yellow">需 Prism 引擎</span>':'')+'</td>'+
+      (m.required_engine==='prism'?'<br><span class="tag tag-yellow">需 Prism 引擎</span>':'')+
+      (m.strata_native?'<br><span class="tag tag-blue">Strata 原生包</span>':'')+
+      (m.strata_vision?'<br><span class="tag tag-blue">Strata 0.2.28 支持图文</span>':'')+'</td>'+
       '<td>'+(m.size_mb>1024?m.size_gb+' GB':m.size_mb+' MB')+'</td>'+
       '<td>'+(m.is_active?'<span class="tag tag-green">🟢 使用中</span>':'<span class="tag tag-yellow">待命</span>')+'</td>'+
       '<td style="white-space:nowrap">'+(m.is_active?'<span style="font-size:12px;color:var(--text3)">当前模型</span>':
@@ -3835,7 +3995,7 @@ async function loadConfig(){
   setVal('cfg-threads',s.threads);setVal('cfg-ctx_size',s.ctx_size!=null?s.ctx_size:0);
   setVal('cfg-reasoning_budget',s.reasoning_budget!=null?s.reasoning_budget:512);
   setVal('cfg-temperature',sp.temperature);setVal('cfg-top_k',sp.top_k);
-  setVal('cfg-top_p',sp.top_p);setVal('cfg-presence_penalty',sp.presence_penalty);
+  setVal('cfg-max_tokens',sp.max_tokens??2048);setVal('cfg-top_p',sp.top_p);setVal('cfg-presence_penalty',sp.presence_penalty);
   setVal('cfg-spec_type',p.spec_type==='ngram-map-k'?'ngram':(p.spec_type||'auto'));setVal('cfg-spec_draft_n_max',p.spec_draft_n_max!=null?p.spec_draft_n_max:2);
   var prof=({auto:'balanced',maximum:'balanced','质量':'quality','平衡':'balanced','极速':'speed'})[p.profile]||p.profile||'balanced';
   setVal('cfg-performance_profile',prof);setVal('cfg-fit_target_mb',p.fit_target_mb!=null?p.fit_target_mb:0);
@@ -3843,6 +4003,7 @@ async function loadConfig(){
   setVal('cfg-n_cpu_moe',p.n_cpu_moe!=null?p.n_cpu_moe:0);
   setVal('cfg-qwen38_preset',p.qwen38_preset||'off');
   setVal('cfg-engine',s.engine||'llama.cpp');
+  setVal('cfg-qwen4_drafting',s.qwen4_drafting||'auto');
   setVal('cfg-qwen38_moe_cache_mib',p.qwen38_moe_cache_mib!=null?p.qwen38_moe_cache_mib:0);
   renderPresets();
   var bk=document.getElementById('cfg-gpu_backend');if(bk)bk.value=g.backend||'auto';
@@ -3884,6 +4045,15 @@ function defaultCfg(){
 }
 
 async function saveConfig(){
+  var outputText=getVal('cfg-max_tokens').trim();
+  var outputBudget=Number(outputText);
+  if(!outputText||!Number.isSafeInteger(outputBudget)||outputBudget < -1){
+    showToast('输出预算须为 -1 或非负整数');return;
+  }
+  var contextLength=Number(getVal('cfg-ctx_size'));
+  if(!Number.isInteger(contextLength)||contextLength<0){
+    showToast('上下文长度请输入大于等于 0 的整数',6000);return;
+  }
   var tensorSplit=getVal('cfg-tensor_split');
   if(tensorSplit){
     var weights=tensorSplit.split(',');
@@ -3918,10 +4088,11 @@ async function saveConfig(){
            shard_file_sizes:oldModel.shard_file_sizes||undefined,mmproj_map:oldModel.mmproj_map||{}},
     download:{hf_mirror:getVal('cfg-hf_mirror'),github_mirror:getVal('cfg-github_mirror'),timeout:300,retries:3},
      server:{host:'0.0.0.0',port:serverPort,threads:getNum('cfg-threads',0),
-             ctx_size:getNum('cfg-ctx_size',0),
+             ctx_size:contextLength,
              enable_thinking:document.getElementById('cfg-thinking').classList.contains('on'),
              reasoning_budget:getNum('cfg-reasoning_budget',512),
-             engine:getVal('cfg-engine')||'llama.cpp'},
+             engine:getVal('cfg-engine')||'llama.cpp',
+             qwen4_drafting:getVal('cfg-qwen4_drafting')||'auto'},
      compat:oldCompat,
      gpu:{backend:document.getElementById('cfg-gpu_backend').value||'auto',
          gpu_layers:getNum('cfg-gpu_layers',-1),
@@ -3932,7 +4103,7 @@ async function saveConfig(){
          reserve_mb:gpuReserve,
          flash_attention:document.getElementById('cfg-flash_attn').classList.contains('on')},
     sampling:{temperature:getFloat('cfg-temperature',0.7),top_k:getNum('cfg-top_k',20),
-              top_p:getFloat('cfg-top_p',0.8),presence_penalty:getFloat('cfg-presence_penalty',1.5),max_tokens:2048},
+              top_p:getFloat('cfg-top_p',0.8),presence_penalty:getFloat('cfg-presence_penalty',1.5),max_tokens:outputBudget},
     performance:oldPerf,
     build:{use_openblas:true,jobs:0},ui:{language:'zh',verbose:true}
   };
@@ -3950,7 +4121,7 @@ async function startDeploy(){
   if(_selectedMain || _selectedMmproj){
     var pendingNames = [_selectedMain&&_selectedMain.filename, _selectedMmproj&&_selectedMmproj.filename].filter(Boolean);
     if(!confirm('检测到模型市场已勾选但尚未确认的文件：\n'+pendingNames.join('\n')+'\n\n是否先设为待部署模型并开始部署？'))return;
-    await applySelectedFilesForDeploy();
+    if(!await applySelectedFilesForDeploy())return;
     closeFileModal();
   }
   var cfg=await api('/api/config');
@@ -4092,6 +4263,7 @@ async function loadStrataInfo(){
   box.innerHTML=
     '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">'+
     '<div class="form-group"><div class="form-label">引擎</div><div style="font-weight:600">'+v(r.engine,r.engine_offered)+(r.engine_variant?' · '+esc(r.engine_variant):'')+'</div></div>'+
+    '<div class="form-group"><div class="form-label">Qwen4 专用引擎</div><div style="font-weight:600">'+v(r.qwen4_engine,r.qwen4_offered)+'</div></div>'+
     '<div class="form-group"><div class="form-label">控制程序</div><div style="font-weight:600">'+v(r.control,r.control_offered)+'</div></div>'+
     '<div class="form-group"><div class="form-label">状态</div><div style="font-weight:600">'+tag+'</div></div>'+
     '</div>';
@@ -4225,6 +4397,7 @@ async function pollStatus(){
   var modelText='未部署';
   if(st.model_deployed)modelText=st.model_file+' ('+st.model_size_mb+'MB)';
   if(st.model_size_mismatch)modelText+=' · 大小与市场记录不同';
+  if(st.strata_context)modelText+=' · 上下文 '+formatNum(st.strata_context)+' token';
   document.getElementById('statusContent').innerHTML=
     '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;font-size:14px">'+
     '<div><span style="color:var(--text3)">服务器</span><br>'+
@@ -4237,8 +4410,9 @@ async function pollStatus(){
     '</div><div><span style="color:var(--text3)">模型</span><br>'+
     '<span class="status-dot '+modelDot+'"></span> '+esc(modelText)+
     '</div><div><span style="color:var(--text3)">视觉模块</span><br>'+
-    '<span class="status-dot '+(st.mmproj_deployed?'green':(st.mmproj_file?'red':'yellow'))+'"></span> '+
-    (st.mmproj_deployed?st.mmproj_file:(st.mmproj_file?'未下载':'未配置'))+
+    '<span class="status-dot '+((st.mmproj_deployed||st.strata_vision_active)?'green':(st.mmproj_file?'red':'yellow'))+'"></span> '+
+    (st.strata_qwen4?(st.strata_vision_active?'Strata 图文模式':'由 Strata 视觉启动流程准备'):
+      (st.mmproj_deployed?esc(st.mmproj_file):(st.mmproj_file?'未下载':'未配置')))+
     '</div><div><span style="color:var(--text3)">API 端口</span><br><strong>'+st.port+'</strong></div>'+
     '<div><span style="color:var(--text3)">兼容网关</span><br>'+
     '<span class="status-dot '+(st.gateway_running?'green':'red')+'"></span> '+

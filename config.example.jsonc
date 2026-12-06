@@ -24,7 +24,8 @@
   "server": {
     "host": "0.0.0.0",
     "port": 8080,
-    "engine": "llama.cpp",   // 或 "strata"：仅对 Qwen3.8 Flash-Next 生效，其余模型仍用 llama.cpp
+    "engine": "llama.cpp",   // Strata 支持 Flash-Next、Qwen4 UD-IQ4_XS 和原生 QAT 档位
+    "qwen4_drafting": "auto",
     "threads": 0,
     "ctx_size": 0,
     "enable_thinking": false,

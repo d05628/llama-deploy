@@ -778,7 +778,9 @@ def model_identity(model_path: Path, meta: dict) -> str:
 def is_qwen38_flash_next(model_path: Path, meta: dict) -> bool:
     identity = model_identity(model_path, meta)
     arch = str(meta.get("general.architecture", "")).lower()
-    return arch.startswith("qwen4exp") or (
+    if re.search(r"qwen[\s._-]*4[\s._-]+35b[\s._-]+a3b", identity):
+        return False
+    return arch == "qwen4exp" or (
         "qwen" in identity and "flash" in identity and "next" in identity
     )
 
@@ -1886,15 +1888,15 @@ def cmd_server(cfg: dict, vision=False, agent=False) -> int:
 
 
 def strata_model(cfg: dict):
-    """The Flash-Next model to serve with Strata, or None when this start stays on llama.cpp."""
+    """The model to serve with Strata, or None when this start stays on llama.cpp."""
     if str((cfg.get("server") or {}).get("engine", "llama.cpp")).strip().lower() != "strata":
         return None
     mc = cfg.get("model", {})
     model = resolve_model(MODELS_DIR / mc.get("model_file", ""), mc)
     if not model:
         return None  # runtime() reports the missing file
-    if not is_qwen38_flash_next(model, gguf_meta(model)):
-        print("⚠️  Strata 只支持 Qwen3.8 Flash-Next，当前模型改用 llama.cpp 启动")
+    if not (strata_engine.qwen4_build(model) or is_qwen38_flash_next(model, gguf_meta(model))):
+        print("当前模型使用 llama.cpp；Strata 可运行 Flash-Next 和已支持的 Qwen4 档位。")
         return None
     if not strata_engine.available():
         print("⚠️  Strata 目前只在 Windows 上接入，本次改用 llama.cpp 启动")
@@ -1912,7 +1914,18 @@ def cmd_strata_background(cfg: dict, model: Path, vision=False, agent=False) -> 
     except Exception as e:
         print(f"Strata 安装失败: {e}")
         return 1
-    gpu = accel((cfg.get("gpu") or {}).get("backend", "auto"))
+    qwen4 = strata_engine.qwen4_build(model)
+    if qwen4 and qwen4 != "ud-iq4_xs":
+        vocabulary = strata_engine.DATA_DIR / "packs" / f"qwen4-35b-a3b-{qwen4}" / "tokenizer/vocab.json"
+        if not vocabulary.is_file():
+            print("正在准备 Qwen4 原生包的分词器和配套文件")
+            if strata_engine.prepare_qwen4(cfg) or not vocabulary.is_file():
+                print("分词器准备失败，请查看部署日志")
+                return 1
+    managed = MODELS_DIR / "qwen4-35b-a3b" / model.name
+    if qwen4 and managed.is_file():
+        model = managed
+    gpu = {} if qwen4 else accel((cfg.get("gpu") or {}).get("backend", "auto"))
     args = strata_engine.launch_args(cfg, model, vision, gpu.get("gpus", []))
     port = _safe_int((cfg.get("server") or {}).get("port"), 8080)
     print(f"   引擎: Strata ({strata_engine.CONTROL_DIR})")
@@ -1927,13 +1940,14 @@ def cmd_strata_background(cfg: dict, model: Path, vision=False, agent=False) -> 
         proc = subprocess.Popen(args, **kwargs)
     PID_FILE.unlink(missing_ok=True)
     MODE_FILE.write_text(json.dumps({"engine": "strata", "pid": proc.pid, "port": port,
+                                     "ctx_size": int(args[args.index("--context") + 1]),
                                      "vision": bool(vision), "agent": bool(agent)}), encoding="utf-8")
     time.sleep(3)
     if proc.poll() is not None and proc.returncode != 0:
         print(f"Strata 启动失败 (退出码: {proc.returncode})")
         print(LOG_FILE.read_text(encoding="utf-8", errors="replace")[-800:])
         return 1
-    print("Strata 正在后台加载模型（首次启动会先下载引擎和草稿层）")
+    print("Strata 正在后台加载模型（首次启动会下载引擎和准备模型文件）")
     print(f"地址: http://localhost:{port}")
     print(f"日志: {LOG_FILE}")
     return 0

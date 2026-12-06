@@ -17,6 +17,7 @@ import subprocess
 import urllib.request
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 BASE_DIR = Path(__file__).resolve().parent
 CONTROL_DIR = BASE_DIR / "engines" / "strata"
@@ -126,17 +127,102 @@ def gpu_roles(gpus: list) -> str:
     return ",".join(roles)
 
 
+QWEN4_IQ4_SHARDS = frozenset(
+    f"qwen4-35b-a3b-ud-iq4_xs-{shard:05d}-of-00002.gguf" for shard in (1, 2)
+)
+
+
+def is_qwen4_iq4(model: Path) -> bool:
+    return model.name.lower() in QWEN4_IQ4_SHARDS
+
+
+def qwen4_build(model: Path) -> str:
+    if is_qwen4_iq4(model):
+        return "ud-iq4_xs"
+    for tier in ("compact", "balanced", "ultra"):
+        if model.name.lower() == f"qwen4-35b-a3b-{tier}.strata":
+            return tier
+    return ""
+
+
+def prepare_qwen4(cfg: dict) -> int:
+    """Use the active terminal's own installer and verified download/preparation chain."""
+    from run import MODELS_DIR, resolve_model
+    mc = cfg.get("model", {})
+    name = Path(mc.get("model_file", ""))
+    build = qwen4_build(name)
+    if not build:
+        raise ValueError("请选择 Qwen4 的 Strata 档位")
+    install(cfg)
+    pointer = HOME_DIR / "Local/Strata/components/control/active.json"
+    active = CONTROL_DIR
+    if pointer.is_file():
+        active = pointer.parent / json.loads(pointer.read_text(encoding="utf-8-sig"))["folder"]
+    env = environment(cfg)
+    env["STRATA_CONTROL_INSTALL"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    model = resolve_model(MODELS_DIR / name, mc)
+    draft = cfg.get("server", {}).get("qwen4_drafting", "auto")
+    if draft == "mtp":
+        draft = "on"
+    options = ["--models-dir", MODELS_DIR, "--data-dir", DATA_DIR, "--no-start", "--yes",
+               "--family", "qwen4-35b-a3b", "--model", build.upper() if is_qwen4_iq4(name) else build.title(), "--mtp", draft,
+               "--vision", "yes"]
+    if not is_qwen4_iq4(name):
+        options.extend(["--ple", "q4"])
+    supplied = False
+    if model:
+        parent = model.parent
+        required = ["mmproj-BF16.gguf", "mtp-rt/dense.bin"] if is_qwen4_iq4(model) else [
+            "Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-Vision.strata", "Qwen4-35B-A3B-MTP.strata",
+            "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json",
+            "tokenizer/chat_template.jinja", "tokenizer/generation_config.json"]
+        supplied = all((parent / asset).is_file() for asset in required)
+    if supplied:
+        options.extend(["--gguf-dir", model.parent])
+    elif model:
+        # Managed installs can download missing companions. Reuse existing weights
+        # on the same volume via hard links, including the shared GGUF PLE shard.
+        folder = MODELS_DIR / "qwen4-35b-a3b"
+        folder.mkdir(exist_ok=True)
+        companions = [model, *(model.with_name(n) for n in ("Qwen4-35B-A3B-PLE-Q4.gguf",
+                      "Qwen4-35B-A3B-Vision.strata", "Qwen4-35B-A3B-MTP.strata", "mmproj-BF16.gguf"))]
+        shard2 = model.with_name(model.name.replace("00001-of-", "00002-of-"))
+        if is_qwen4_iq4(model):
+            companions.append(shard2)
+        for path in companions:
+            dest = folder / path.name
+            if path.is_file() and not dest.exists():
+                dest.hardlink_to(path)
+        if is_qwen4_iq4(model) and shard2.is_file():
+            shared = folder / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+            if not shared.exists():
+                shared.hardlink_to(shard2)
+    return subprocess.call([str(active / "python/python.exe"), str(active / "setup.py"),
+                            *map(str, options)], env=env, cwd=active)
+
+
 def launch_args(cfg: dict, model: Path, vision: bool, gpus: list, displays: set = None) -> list:
     sc = cfg.get("server") or {}
+    build = qwen4_build(model)
+    default_context = 131072 if build else DEFAULT_CONTEXT
     try:
-        context = int(sc.get("ctx_size") or 0) or DEFAULT_CONTEXT
+        context = int(sc.get("ctx_size") or 0) or default_context
     except (TypeError, ValueError):
-        context = DEFAULT_CONTEXT
+        context = default_context
     # Strata's CPU image encoder crashes on a Ryzen 5600 (0xC0000005); the GPU one starts in ~3 s.
-    vision_mode = "gpu" if vision else "off"
-    args = ["launch", "--model-path", model, "--data-dir", DATA_DIR, "--context", context,
+    vision_mode = ("cpu" if build == "ud-iq4_xs" else "gpu") if vision else "off"
+    # The Qwen4 setup reads both GGUF shards from the supplied folder.
+    args = ["launch", "--model-path", model.parent if build == "ud-iq4_xs" else model,
+            "--data-dir", DATA_DIR, "--context", context,
             "--vision", vision_mode, "--tune", "skip", "--access", "local",
             "--port", int(sc.get("port") or 8080), "--no-tui", "--yes"]
+    if build:
+        draft = sc.get("qwen4_drafting", "auto")
+        if build != "ud-iq4_xs":
+            args += ["--ple", "q4"]
+        return command(*args, "--family", "qwen4-35b-a3b", "--model", build,
+                       "--drafting", "mtp" if draft == "on" else draft)
     roles = gpu_roles(gpus)
     if roles:
         args += ["--gpu-roles", roles]
@@ -171,7 +257,22 @@ def status(port: int, timeout: float = 2.0) -> dict:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return {}
-    return data if data.get("service") == "strata" else {}
+    if data.get("service") != "strata":
+        return {}
+    # Control 0.1.75.2 reports only its external image encoder in /health.
+    # Native QAT handles images inside the engine. Check its actual run config.
+    for tier in ("compact", "balanced", "ultra"):
+        if data.get("model") == "qwen4-35b-a3b-" + tier and not data.get("images"):
+            ctx = int(data.get("max_context") or 0)
+            path = HOME_DIR / f"Local/Strata/launch/{tier}-{ctx // 1024}k.json"
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                args = saved["args"]
+                data["images"] = (saved["model_name"] == data["model"] and "--vision" in args
+                                  and Path(args[args.index("--vision") + 1]).is_file())
+            except (OSError, ValueError, TypeError, KeyError, IndexError):
+                pass
+    return data
 
 
 def stop(cfg: dict, timeout: int = 240) -> str:
@@ -270,6 +371,17 @@ def stage_feed(cfg: dict, packages: bool = False, say=print):
         pkg = next((p for p in (feed.get("control") or {}).get("packages", []) if p.get("platform") == platform), None)
         if pkg:
             wanted.append((pkg["url"], pkg.get("sha256", "")))
+    # The signed feed cannot be rewritten, and Strata rejects remote references
+    # when its feed source is a local directory. Let it use the remote feed so
+    # absolute references keep their original release tags.
+    for ref, _ in wanted:
+        parsed = urlsplit(ref)
+        if parsed.scheme or parsed.netloc:
+            say("更新源包含远程软件包，改用在线签名更新源")
+            return None
+        if ref != Path(ref).name or ref in (".", "..") or parsed.query or parsed.fragment:
+            say(f"⚠️ 无法在本地暂存软件包引用 {ref!r}，改用在线签名更新源")
+            return None
     for name, sha in wanted:
         say(f"正在下载 {name} ...")
         if not fetch_release_file(cfg, name, FEED_DIR / name, sha, say=say):
@@ -327,9 +439,12 @@ def update_check(cfg: dict) -> dict:
             "engine_offered": (engine.get("offered") or {}).get("version"),
             "engine_variant": (engine.get("installed") or {}).get("variant"),
             "control": control.get("installed"), "control_offered": control.get("offered")}
+    q4 = next((item for item in data.get("shape_engines", []) if item.get("shape") == "q4_lite"), {})
+    info.update(qwen4_engine=q4.get("installed"), qwen4_offered=q4.get("offered"))
     info["update_available"] = any(
         offered and offered != current for current, offered in
-        ((info["engine"], info["engine_offered"]), (info["control"], info["control_offered"])))
+        ((info["engine"], info["engine_offered"]), (info["control"], info["control_offered"]),
+         (info["qwen4_engine"], info["qwen4_offered"])))
     return info
 
 
@@ -353,8 +468,9 @@ def launcher_running(pid: int) -> bool:
 if __name__ == "__main__":
     # python strata_engine.py update  (the web manager's upgrade button runs this)
     import sys
-    if sys.argv[1:] != ["update"]:
-        sys.exit("用法: python strata_engine.py update")
+    if sys.argv[1:] not in (["update"], ["prepare-qwen4"]):
+        sys.exit("用法: python strata_engine.py update | prepare-qwen4")
     from run import CONFIG_FILE, parse_jsonc
-    sys.stdout.reconfigure(line_buffering=True, errors="replace")
-    sys.exit(update(parse_jsonc(CONFIG_FILE) or {}))
+    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True, errors="replace")
+    action = prepare_qwen4 if sys.argv[1] == "prepare-qwen4" else update
+    sys.exit(action(parse_jsonc(CONFIG_FILE) or {}))

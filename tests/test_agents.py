@@ -1,10 +1,16 @@
+import http.server
 import json
+import sqlite3
+import subprocess
 import tempfile
+import threading
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
 import agents
+import manager
 
 GATEWAY = "http://127.0.0.1:11434"
 
@@ -159,6 +165,268 @@ class AgentIsolationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 agents.validate_cwd(str(Path(tmp) / "missing"))
             self.assertEqual(agents.validate_cwd(tmp), Path(tmp).resolve())
+
+
+class PowerShellLauncherTests(unittest.TestCase):
+    def test_ps1_launcher_isolation_quoting_dedup_and_ast_syntax(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(agents, "IS_WIN", True):
+            base = Path(tmp)
+            (base / "compat.py").write_text("", encoding="utf-8")
+            work = base / "proj's dir"
+            work.mkdir()
+            env = agents.build_env("claude", base / "agents" / "claude", GATEWAY, "local", "k'ey", 65536)
+            with mock.patch.object(agents, "PROJECT_DIR", base):
+                launcher = agents.write_launcher(
+                    base,
+                    "claude",
+                    env,
+                    work,
+                    args=["--resume", "abc-123"],
+                    extra_path=[base / "bin1", base / "bin2"],
+                    shell="pwsh",
+                    upstream_url="http://127.0.0.1:8080",
+                )
+            self.assertEqual(launcher.name, "launch-claude.ps1")
+            raw_bytes = launcher.read_bytes()
+            self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"))
+            text = raw_bytes.decode("utf-8-sig")
+            self.assertIn("$Host.UI.RawUI.WindowTitle = 'llama-deploy agent - Claude Code'", text)
+            self.assertIn("Remove-Item -Path 'Env:ANTHROPIC_API_KEY' -ErrorAction SilentlyContinue", text)
+            self.assertIn("$env:ANTHROPIC_AUTH_TOKEN = 'k''ey'", text)
+            self.assertIn(f"$env:GIT_CEILING_DIRECTORIES = '{base}'", text)
+            self.assertIn(f"$env:PWD = {agents._ps_quote(str(work))}", text)
+            self.assertIn("-notcontains $__llamaAddPath", text)
+            self.assertIn("compat.py", text)
+            self.assertIn("http://127.0.0.1:8080/props", text)
+            self.assertLess(text.index("compat.py"), text.index("& 'claude' '--resume' 'abc-123'"))
+            self.assertNotIn("chcp 65001", text)
+            self.assertNotIn("setx", text.lower())
+            self.assertNotIn("reg add", text.lower())
+            self.assertNotIn("setenvironmentvariable", text.lower())
+
+            pwsh = agents.shell_executable("pwsh")
+            if pwsh:
+                ps_check = (
+                    "$e = $null; "
+                    f"[void][System.Management.Automation.Language.Parser]::ParseFile('{launcher}', [ref]$null, [ref]$e); "
+                    "if ($e.Count -gt 0) { $e | ForEach-Object { $_.Message }; exit 1 }"
+                )
+                r = subprocess.run([str(pwsh), "-NoProfile", "-Command", ps_check], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_resume_launcher_uses_separate_filename(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(agents, "IS_WIN", True):
+            base = Path(tmp)
+            fresh = agents.write_launcher(base, "codex", {}, base, ["-m", "local"], shell="pwsh")
+            resumed = agents.write_launcher(
+                base,
+                "codex",
+                {},
+                base,
+                ["resume", "-m", "local", "sess-1"],
+                shell="pwsh",
+                filename=agents.launcher_filename("codex", "pwsh", resume=True),
+            )
+            self.assertEqual(fresh.name, "launch-codex.ps1")
+            self.assertEqual(resumed.name, "launch-codex-resume.ps1")
+            self.assertTrue(fresh.is_file() and resumed.is_file())
+            self.assertIn("恢复历史对话", resumed.read_text(encoding="utf-8-sig"))
+            self.assertNotIn("恢复历史对话", fresh.read_text(encoding="utf-8-sig"))
+
+
+class ResumeArgsTests(unittest.TestCase):
+    def test_resume_args_for_all_agents(self):
+        home = Path("h")
+        with mock.patch.object(agents, "IS_WIN", True):
+            self.assertEqual(agents.resume_args("codex", home, "loc", "s1"), ["resume", "-m", "loc", "--no-daemon", "s1"])
+            self.assertEqual(agents.resume_args("codex", home, "loc", resume_last=True),
+                             ["resume", "-m", "loc", "--no-daemon", "--last"])
+            self.assertEqual(agents.resume_args("claude", home, "loc", "s1"), ["--resume", "s1"])
+            self.assertEqual(agents.resume_args("claude", home, "loc", resume_last=True), ["--continue"])
+            self.assertEqual(agents.resume_args("qwen", home, "loc", "s1"), ["--resume", "s1"])
+            self.assertEqual(agents.resume_args("qwen", home, "loc", resume_last=True), ["--continue"])
+            self.assertEqual(agents.resume_args("opencode", home, "loc", "s1"), ["--session", "s1"])
+            self.assertEqual(agents.resume_args("opencode", home, "loc", resume_last=True), ["--continue"])
+            self.assertEqual(agents.resume_args("gemini", home, "loc", "s1", session_file="f.jsonl"),
+                             ["--session-file", "f.jsonl"])
+            self.assertEqual(agents.resume_args("gemini", home, "loc", "s1"), ["--resume", "s1"])
+            self.assertEqual(agents.resume_args("gemini", home, "loc", resume_last=True), ["--resume", "latest"])
+            aider_res = agents.resume_args("aider", home, "loc", "a", session_file="hist.md")
+            self.assertIn("--restore-chat-history", aider_res)
+            self.assertIn("--chat-history-file", aider_res)
+            self.assertEqual(aider_res[aider_res.index("--chat-history-file") + 1], "hist.md")
+
+
+class SessionDiscoveryTests(unittest.TestCase):
+    def test_list_sessions_parses_all_six_agents_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            work = base / "proj"
+            work.mkdir()
+
+            # 1. Codex SQLite (active + archived + verbatim prefix)
+            codex_home = agents.agent_home(base, "codex")
+            codex_home.mkdir(parents=True)
+            con = sqlite3.connect(codex_home / "state_5.sqlite")
+            con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, title TEXT, first_user_message TEXT, updated_at INTEGER, archived INTEGER, tokens_used INTEGER)")
+            con.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("c1", "\\\\?\\" + str(work), "", "Codex 标题", "first msg", 1796817866, 0, 12000))
+            con.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("c2", str(work), "", "Archived", "old", 1796817999, 1, 100))
+            con.commit()
+            con.close()
+            codex_sessions = agents.list_sessions(base, "codex")
+            self.assertEqual(len(codex_sessions), 1)
+            self.assertEqual(codex_sessions[0]["id"], "c1")
+            self.assertEqual(codex_sessions[0]["cwd"], str(work))
+            self.assertEqual(codex_sessions[0]["title"], "Codex 标题")
+            self.assertTrue(codex_sessions[0]["cwd_exists"])
+
+            # 2. Claude history.jsonl
+            claude_home = agents.agent_home(base, "claude")
+            claude_home.mkdir(parents=True)
+            (claude_home / "history.jsonl").write_text(
+                json.dumps({"display": "第一轮提问", "timestamp": 1790333647000, "project": str(work), "sessionId": "cl-1"}) + "\n"
+                + json.dumps({"display": "追问", "timestamp": 1790333999000, "project": str(work), "sessionId": "cl-1"}) + "\n",
+                encoding="utf-8",
+            )
+            claude_sessions = agents.list_sessions(base, "claude")
+            self.assertEqual(len(claude_sessions), 1)
+            self.assertEqual(claude_sessions[0]["id"], "cl-1")
+            self.assertEqual(claude_sessions[0]["title"], "第一轮提问")
+
+            # 3. Qwen chats/*.jsonl
+            q_chats = agents.agent_home(base, "qwen") / "projects" / "proj" / "chats"
+            q_chats.mkdir(parents=True)
+            (q_chats / "q1.jsonl").write_text(
+                json.dumps({
+                    "sessionId": "q1", "cwd": str(work), "timestamp": "2026-10-24T03:08:00Z",
+                    "type": "user", "message": {"role": "user", "parts": [{"text": "Qwen 任务"}]},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            qwen_sessions = agents.list_sessions(base, "qwen")
+            self.assertEqual(len(qwen_sessions), 1)
+            self.assertEqual(qwen_sessions[0]["title"], "Qwen 任务")
+
+            # 4. Gemini session-*.jsonl + .project_root + skip <session_context>
+            g_proj = agents.agent_home(base, "gemini") / ".gemini" / "tmp" / "proj"
+            (g_proj / "chats").mkdir(parents=True)
+            (g_proj / ".project_root").write_text(str(work), encoding="utf-8")
+            g_file = g_proj / "chats" / "session-2026-10-26T10-58-0be511cb.jsonl"
+            g_file.write_text(
+                "\n".join([
+                    json.dumps({"sessionId": "g-1", "startTime": "2026-10-26T10:58:00Z", "lastUpdated": "2026-10-26T11:00:00Z"}),
+                    json.dumps({"$set": {"messages": [{"type": "user", "content": [{"text": "<session_context>\nboilerplate"}]}]}}),
+                    json.dumps({"type": "user", "timestamp": "2026-10-26T11:01:00Z", "content": [{"text": "Gemini 真实问题"}]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            gemini_sessions = agents.list_sessions(base, "gemini")
+            self.assertEqual(len(gemini_sessions), 1)
+            self.assertEqual(gemini_sessions[0]["title"], "Gemini 真实问题")
+            self.assertEqual(gemini_sessions[0]["cwd"], str(work))
+            self.assertEqual(gemini_sessions[0]["session_file"], str(g_file))
+
+            # 5. OpenCode opencode.db (excludes parent_id and time_archived)
+            oc_db = agents.agent_home(base, "opencode") / "xdg" / "data" / "opencode" / "opencode.db"
+            oc_db.parent.mkdir(parents=True)
+            con = sqlite3.connect(oc_db)
+            con.execute("CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_updated INTEGER, time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER)")
+            con.execute("INSERT INTO session VALUES ('oc-1', NULL, ?, 'OpenCode 主会话', 1796000000000, NULL, 500, 300)", (str(work),))
+            con.execute("INSERT INTO session VALUES ('oc-sub', 'oc-1', ?, '子任务', 1796000009000, NULL, 10, 10)", (str(work),))
+            con.execute("INSERT INTO session VALUES ('oc-arch', NULL, ?, '已归档', 1796000010000, 1796000011000, 10, 10)", (str(work),))
+            con.commit()
+            con.close()
+            oc_sessions = agents.list_sessions(base, "opencode")
+            self.assertEqual([s["id"] for s in oc_sessions], ["oc-1"])
+            self.assertEqual(oc_sessions[0]["tokens"], 800)
+
+            # 6. Aider .aider.chat.history.md
+            (work / ".aider.chat.history.md").write_text("# aider chat started\n#### 修复登录 bug\n已修复。\n", encoding="utf-8")
+            aider_sessions = agents.list_sessions(base, "aider", cwd=work)
+            self.assertEqual(len(aider_sessions), 1)
+            self.assertEqual(aider_sessions[0]["title"], "修复登录 bug")
+
+
+class AgentWindowTrackingTests(unittest.TestCase):
+    def test_tracks_cmd_pwsh_and_powershell_launcher_windows(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(agents, "IS_WIN", True):
+            base = Path(tmp)
+            marker_cmd = base / "agents" / "launch-codex.cmd"
+            marker_ps1 = base / "agents" / "launch-claude-resume.ps1"
+            fake_out = "\n".join([
+                f"1001|cmd.exe /k \"{marker_cmd}\"",
+                f"1002|\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoExit -File \"{marker_ps1}\"",
+                f"1003|powershell.exe -File \"{base / 'agents' / 'launch-qwen.ps1'}\"",
+                "1004|pwsh.exe -Command Get-Date",
+            ])
+            fake_res = mock.Mock(stdout=fake_out)
+            with mock.patch("subprocess.run", return_value=fake_res):
+                self.assertEqual(agents.agent_window_pids(base), [1001, 1002, 1003])
+
+
+class ManagerAgentApiTests(unittest.TestCase):
+    @staticmethod
+    def _json(url, data=None):
+        body = None if data is None else json.dumps(data).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={
+            "Content-Type": "application/json", "X-Manager-Token": manager.SESSION_TOKEN,
+        })
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.load(resp)
+
+    def test_agents_list_sessions_and_close_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            work = base / "ws"
+            work.mkdir()
+            codex_home = agents.agent_home(base, "codex")
+            codex_home.mkdir(parents=True)
+            con = sqlite3.connect(codex_home / "state_5.sqlite")
+            con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, title TEXT, first_user_message TEXT, updated_at INTEGER, archived INTEGER, tokens_used INTEGER)")
+            con.execute("INSERT INTO threads VALUES ('sid-99', ?, '', 'API 测试会话', 'hi', 1796817866, 0, 500)", (str(work),))
+            con.commit()
+            con.close()
+
+            with mock.patch.object(manager, "BASE_DIR", base), \
+                 mock.patch.object(agents, "agent_window_pids", return_value=[111, 222]), \
+                 mock.patch.object(agents, "close_agent_windows", return_value=2), \
+                 mock.patch.object(manager.deploy_mgr, "stop_server", return_value={"status": "ok", "message": "已停止"}) as stop_srv, \
+                 mock.patch.object(manager.deploy_mgr, "launch_agent", return_value={"status": "ok", "message": "ok"}) as launch_mock, \
+                 http.server.ThreadingHTTPServer(("127.0.0.1", 0), manager.APIHandler) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                url = f"http://127.0.0.1:{server.server_port}"
+                try:
+                    info = self._json(url + "/api/agents")
+                    self.assertIn("shells", info)
+                    self.assertIn("default_shell", info)
+                    self.assertEqual(info["running_windows"], 2)
+                    codex_item = next(a for a in info["agents"] if a["id"] == "codex")
+                    self.assertEqual(codex_item["session_count"], 1)
+                    self.assertEqual(codex_item["latest_session"]["title"], "API 测试会话")
+
+                    sess = self._json(url + "/api/agents/sessions?agent=codex")
+                    self.assertEqual(sess["status"], "ok")
+                    self.assertEqual(sess["sessions"][0]["id"], "sid-99")
+
+                    self._json(url + "/api/agents/launch", {
+                        "agent": "codex", "cwd": str(work), "vision": True,
+                        "shell": "pwsh", "session_id": "sid-99", "resume_last": False,
+                    })
+                    self.assertEqual(launch_mock.call_args.args[:7], ("codex", str(work), True, "pwsh", "sid-99", "", False))
+
+                    keep_srv = self._json(url + "/api/agents/close", {"stop_server": False})
+                    self.assertIn("模型服务保持运行", keep_srv["message"])
+                    stop_srv.assert_not_called()
+
+                    stop_all = self._json(url + "/api/agents/close", {"stop_server": True})
+                    self.assertIn("已停止", stop_all["message"])
+                    stop_srv.assert_called_once()
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=2)
 
 
 if __name__ == "__main__":

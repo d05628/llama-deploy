@@ -818,8 +818,8 @@ def bench_reports(limit: int = 6) -> dict:
     return {"reports": reports, "agent_names": {k: v["name"] for k, v in agents.AGENTS.items()}}
 
 
-def agents_launcher_path(agent: str) -> Path:
-    return BASE_DIR / "agents" / (f"launch-{agent}.cmd" if platform.system() == "Windows" else f"launch-{agent}.sh")
+def agents_launcher_path(agent: str, shell: str = "") -> Path:
+    return BASE_DIR / "agents" / agents.launcher_filename(agent, agents.resolve_shell(shell or "auto"))
 
 
 def get_engine_info(check_latest: bool = True) -> dict:
@@ -1655,6 +1655,8 @@ class DeployManager:
         self.deploy_process = None
         self.deploy_log = []
         self.is_deploying = False
+        self.agent_state = {"agent": "", "state": "idle", "message": ""}
+        self._agent_lock = threading.Lock()
 
     def _start_task(self, command: list, start_message: str, env: dict = None, cwd: Path = BASE_DIR):
         if self.is_deploying:
@@ -1735,33 +1737,90 @@ class DeployManager:
                                 "Strata 升级已启动")
 
     # ---------- 一键启动 agent（Claude Code / Codex / Gemini CLI） ----------
-    agent_state = {"agent": "", "state": "idle", "message": ""}
 
-    def list_agents(self) -> dict:
-        items = [{"id": key, "name": info["name"], "tag": info.get("tag", ""), "desc": info.get("desc", ""),
-                  "installed": agents.installed(key),
-                  "install": info["install"],
-                  "launcher": str(agents_launcher_path(key))} for key, info in agents.AGENTS.items()]
-        return {"agents": items, "state": dict(self.agent_state),
-                "default_cwd": str(agents.default_workspace()), "legacy_cwd": str(agents.legacy_workspace()),
-                "home": str(Path.home())}
+    def list_agents(self, cwd: str = "") -> dict:
+        shells = agents.detect_shells()
+        default_shell = agents.preferred_shell()
+        parsed_cwd = None
+        if (cwd or "").strip():
+            try:
+                parsed_cwd = agents.validate_cwd(cwd)
+            except ValueError:
+                parsed_cwd = None
+        items = []
+        for key, info in agents.AGENTS.items():
+            sessions = agents.list_sessions(BASE_DIR, key, cwd=parsed_cwd, limit=50)
+            items.append({
+                "id": key,
+                "name": info["name"],
+                "tag": info.get("tag", ""),
+                "desc": info.get("desc", ""),
+                "installed": agents.installed(key),
+                "install": info["install"],
+                "launcher": str(agents_launcher_path(key, default_shell)),
+                "session_count": len(sessions),
+                "latest_session": sessions[0] if sessions else None,
+                "supports_resume": True,
+            })
+        return {
+            "agents": items,
+            "state": dict(self.agent_state),
+            "default_cwd": str(agents.default_workspace()),
+            "legacy_cwd": str(agents.legacy_workspace()),
+            "home": str(Path.home()),
+            "shells": shells,
+            "default_shell": default_shell,
+            "running_windows": len(agents.agent_window_pids(BASE_DIR)),
+        }
 
-    def launch_agent(self, agent: str, cwd: str, vision: bool = False) -> dict:
+    def list_agent_sessions(self, agent: str, cwd: str = "", limit: int = 30) -> dict:
+        if agent not in agents.AGENTS:
+            return {"status": "error", "message": f"未知 agent: {agent}", "sessions": []}
+        parsed_cwd = None
+        if (cwd or "").strip():
+            try:
+                parsed_cwd = agents.validate_cwd(cwd)
+            except ValueError:
+                parsed_cwd = None
+        sessions = agents.list_sessions(BASE_DIR, agent, cwd=parsed_cwd, limit=limit)
+        return {"status": "ok", "agent": agent, "sessions": sessions}
+
+    def launch_agent(
+        self,
+        agent: str,
+        cwd: str,
+        vision: bool = False,
+        shell: str = "auto",
+        session_id: str = "",
+        session_file: str = "",
+        resume_last: bool = False,
+    ) -> dict:
         if agent not in agents.AGENTS:
             return {"status": "error", "message": f"未知 agent: {agent}"}
         if not agents.installed(agent):
             return {"status": "error",
                     "message": f"未安装 {agents.AGENTS[agent]['name']}，请先运行: {agents.AGENTS[agent]['install']}"}
-        if self.agent_state.get("state") == "starting":
-            return {"status": "error", "message": "上一个 agent 还在启动中，请稍候"}
+        try:
+            resolved_shell = agents.resolve_shell(shell or "auto", require_available=True)
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}
         try:
             workdir = agents.validate_cwd(cwd)
         except ValueError as e:
             return {"status": "error", "message": str(e)}
         name = agents.AGENTS[agent]["name"]
-        self.agent_state = {"agent": agent, "state": "starting", "message": f"正在准备 {name}..."}
-        threading.Thread(target=self._launch_agent_worker, args=(agent, workdir, vision), daemon=True).start()
-        return {"status": "ok", "message": f"正在为 {name} 准备本地模型..."}
+        is_resume = bool(session_id or session_file or resume_last)
+        action_label = "恢复对话" if is_resume else "准备本地模型"
+        with self._agent_lock:
+            if self.agent_state.get("state") == "starting":
+                return {"status": "error", "message": "上一个 agent 还在启动中，请稍候"}
+            self.agent_state = {"agent": agent, "state": "starting", "message": f"正在为 {name} {action_label}..."}
+        threading.Thread(
+            target=self._launch_agent_worker,
+            args=(agent, workdir, vision, resolved_shell, session_id, session_file, resume_last),
+            daemon=True,
+        ).start()
+        return {"status": "ok", "message": f"正在为 {name} {action_label}..."}
 
     def _server_has_vision(self, port: int):
         try:
@@ -1770,8 +1829,46 @@ class DeployManager:
         except Exception:
             return None
 
-    def _launch_agent_worker(self, agent: str, workdir: Path, vision: bool = False):
+    def _gateway_reachable(self, port: int) -> bool:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as resp:
+                return 200 <= resp.status < 500
+        except Exception:
+            return False
+
+    def _ensure_gateway_ready(self) -> dict:
+        gw = self.start_gateway()
+        if gw.get("status") != "ok":
+            raise RuntimeError(gw.get("message", "兼容网关启动失败"))
+        gw_port = int(gw.get("gateway_port") or 11434)
+        for _ in range(4):
+            if self._gateway_reachable(gw_port):
+                return gw
+            time.sleep(1)
+        # 网关 PID 存在但端口无响应（或僵死）：重启一次自愈
+        self.stop_gateway()
+        gw = self.start_gateway()
+        if gw.get("status") != "ok":
+            raise RuntimeError(gw.get("message", "兼容网关重启失败"))
+        gw_port = int(gw.get("gateway_port") or 11434)
+        for _ in range(4):
+            if self._gateway_reachable(gw_port):
+                return gw
+            time.sleep(1)
+        raise RuntimeError(f"兼容网关端口 {gw_port} 无响应，请查看 .compat-server.log")
+
+    def _launch_agent_worker(
+        self,
+        agent: str,
+        workdir: Path,
+        vision: bool = False,
+        resolved_shell: str = "",
+        session_id: str = "",
+        session_file: str = "",
+        resume_last: bool = False,
+    ):
         name = agents.AGENTS[agent]["name"]
+        target_shell = resolved_shell or agents.preferred_shell()
 
         def step(message):
             self.agent_state = {"agent": agent, "state": "starting", "message": message}
@@ -1779,9 +1876,17 @@ class DeployManager:
         try:
             cfg = parse_jsonc(CONFIG_FILE) if CONFIG_FILE.exists() else default_config()
             port = int(cfg.get("server", {}).get("port", 8080) or 8080)
-            running = self.get_server_status().get("server_running")
+            status = self.get_server_status()
+            running = status.get("server_running")
             mode = read_server_mode()
-            if running and (mode.get("agent") is not True or bool(mode.get("vision")) != vision):
+            reusable_strata = (
+                running
+                and mode.get("engine") == "strata"
+                and not status.get("server_loading")
+                and int(status.get("strata_context") or 0) >= 65536
+                and bool(status.get("strata_vision_active")) == bool(vision)
+            )
+            if running and not reusable_strata and (mode.get("agent") is not True or bool(mode.get("vision")) != vision):
                 # 已在运行的服务不是 agent 模式（聊天配置上下文太小），或视觉开关不一致：切换
                 step("正在把模型服务切换到 agent 模式（长上下文）...")
                 self.stop_server()
@@ -1795,7 +1900,8 @@ class DeployManager:
             step("等待模型加载完成...")
             props = None
             # Strata 首次启动要先下载引擎和约 5GB 的草稿层
-            deadline = time.time() + (3600 if read_server_mode().get("engine") == "strata" else 600)
+            engine_kind = read_server_mode().get("engine")
+            deadline = time.time() + (3600 if engine_kind == "strata" else 600)
             while time.time() < deadline:
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/props", timeout=3) as resp:
@@ -1803,15 +1909,14 @@ class DeployManager:
                     break
                 except Exception:
                     if not self.get_server_status().get("server_running"):
-                        raise RuntimeError("模型服务在加载过程中退出，请查看 .llama-server.log")
+                        log_hint = "engines/strata/logs/ 或 .strata-server.log" if engine_kind == "strata" else ".llama-server.log"
+                        raise RuntimeError(f"模型服务在加载过程中退出，请查看 {log_hint}")
                     time.sleep(2)
             if props is None:
                 raise RuntimeError("等待模型加载超时")
             n_ctx = int((props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx") or 0)
-            step("正在启动兼容网关...")
-            gw = self.start_gateway()
-            if gw.get("status") != "ok":
-                raise RuntimeError(gw.get("message", "兼容网关启动失败"))
+            step("正在启动并校验兼容网关...")
+            gw = self._ensure_gateway_ready()
             gateway = f"http://127.0.0.1:{gw['gateway_port']}"
             alias = gw.get("gateway_model_alias") or "llama-deploy-local"
             api_key = gw.get("gateway_api_key") or "local-no-key-needed"
@@ -1820,10 +1925,29 @@ class DeployManager:
             env = agents.build_env(agent, home, gateway, alias, api_key, n_ctx)
             # agent 自己的目录也加进 PATH：不在 PATH 里的安装位置（如 ~/.local/bin）同样能启动
             exe_dir = [agents.command_path(agent).parent] if agents.command_path(agent) else []
-            launcher = agents.write_launcher(BASE_DIR, agent, env, workdir,
-                                             agents.command_args(agent, home, alias),
-                                             exe_dir + agents.find_tool_dirs())
-            agents.open_terminal(launcher)
+            is_resume = bool(session_id or session_file or resume_last)
+            args = (
+                agents.resume_args(
+                    agent, home, alias, session_id=session_id,
+                    resume_last=resume_last, session_file=session_file,
+                )
+                if is_resume
+                else agents.command_args(agent, home, alias)
+            )
+            launcher_name = agents.launcher_filename(agent, target_shell, resume=is_resume)
+            launcher = agents.write_launcher(
+                BASE_DIR,
+                agent,
+                env,
+                workdir,
+                args,
+                exe_dir + agents.find_tool_dirs(),
+                shell=target_shell,
+                filename=launcher_name,
+                upstream_url=f"http://127.0.0.1:{port}",
+                gateway_url=gateway,
+            )
+            agents.open_terminal(launcher, shell=target_shell)
             note = ""
             if n_ctx and n_ctx < 60000 and agent in ("claude", "codex", "qwen", "gemini", "opencode"):
                 note = (f"；当前上下文仅 {n_ctx}，agent 的系统提示与工具定义约占 2-3 万 token，"
@@ -1831,18 +1955,27 @@ class DeployManager:
             warn = agents.workspace_warning(workdir)
             if warn:
                 note += "；⚠️ " + warn
-            self.agent_state = {"agent": agent, "state": "opened",
-                                "message": f"已在新窗口打开 {name}（上下文 {n_ctx}）{note}。"
-                                           f"以后也可直接双击 {launcher}"}
+            verb = "继续历史对话" if is_resume else "打开"
+            shell_label = agents.SHELL_LABELS.get(target_shell, target_shell)
+            self.agent_state = {
+                "agent": agent,
+                "state": "opened",
+                "message": f"已在 {shell_label} 窗口{verb} {name}（上下文 {n_ctx}）{note}。"
+                           f"启动器：{launcher}",
+            }
         except Exception as e:
             self.agent_state = {"agent": agent, "state": "error", "message": f"{name} 启动失败: {e}"}
 
-    def close_agents(self) -> dict:
+    def close_agents(self, stop_server: bool = True) -> dict:
         closed = agents.close_agent_windows(BASE_DIR)
-        stopped = self.stop_server()
+        if stop_server:
+            stopped = self.stop_server()
+            detail = stopped.get("message", "")
+        else:
+            detail = "模型服务保持运行"
         self.agent_state = {"agent": "", "state": "idle", "message": ""}
         return {"status": "ok",
-                "message": f"已关闭 {closed} 个 agent 窗口；{stopped.get('message', '')}".strip()}
+                "message": f"已关闭 {closed} 个 agent 窗口；{detail}".strip()}
 
     def rollback_llama(self):
         running = running_llama_processes()
@@ -2466,7 +2599,13 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/api/status":
             self._json_resp(deploy_mgr.get_server_status())
         elif path == "/api/agents":
-            self._json_resp(deploy_mgr.list_agents())
+            self._json_resp(deploy_mgr.list_agents(params.get("cwd", "")))
+        elif path == "/api/agents/sessions":
+            try:
+                limit = int(params.get("limit", "30") or 30)
+            except ValueError:
+                limit = 30
+            self._json_resp(deploy_mgr.list_agent_sessions(params.get("agent", ""), params.get("cwd", ""), limit))
         elif path == "/api/llama/info":
             self._json_resp(get_engine_info(params.get("latest", "1") != "0"))
         elif path == "/api/strata/info":
@@ -2638,10 +2777,17 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/api/llama/rollback":
             self._json_resp(deploy_mgr.rollback_llama())
         elif path == "/api/agents/close":
-            self._json_resp(deploy_mgr.close_agents())
+            self._json_resp(deploy_mgr.close_agents(stop_server=bool(data.get("stop_server", True))))
         elif path == "/api/agents/launch":
-            self._json_resp(deploy_mgr.launch_agent(str(data.get("agent", "")), str(data.get("cwd", "")),
-                                                    bool(data.get("vision"))))
+            self._json_resp(deploy_mgr.launch_agent(
+                str(data.get("agent", "")),
+                str(data.get("cwd", "")),
+                bool(data.get("vision")),
+                str(data.get("shell", "auto") or "auto"),
+                str(data.get("session_id", "") or ""),
+                str(data.get("session_file", "") or ""),
+                bool(data.get("resume_last", False)),
+            ))
         elif path == "/api/server/start":
             vision = data.get("vision", False)
             self._json_resp(deploy_mgr.start_server(vision))
@@ -3342,23 +3488,43 @@ a{color:var(--primary);text-decoration:none}
         </div>
       </div>
       <div class="card">
-        <div class="card-title">🤖 一键启动 Agent（本地模型）</div>
-        <div class="form-hint">自动启动模型服务与兼容网关，并在新窗口打开所选工具。只对这个窗口生效、使用独立配置目录，
-          不改动官方配置和登录；平时直接运行 claude / codex / gemini 等仍走官方通道。
-          没装的工具点按钮即可复制安装命令。</div>
-        <div class="form-group" style="margin-top:10px">
-          <label class="form-label" for="agentCwd">工作目录（agent 在这里读写代码）</label>
-          <input class="form-input" id="agentCwd" type="text" placeholder="例如 D:\projects\my-app">
+        <div class="card-title">🤖 一键启动 Agent（本地模型）<span id="agentWinCount" class="tag tag-blue" style="display:none;margin-left:auto"></span></div>
+        <div class="form-hint">自动启动模型服务与兼容网关，并在新终端窗口打开所选工具（支持 PowerShell 7 / Windows PowerShell / CMD）。
+          只对打开的窗口生效、使用独立配置目录，不改动官方配置和登录；平时直接运行 claude / codex / gemini 等仍走官方通道。</div>
+        <div class="form-row" style="margin-top:10px">
+          <div class="form-group" style="margin-bottom:8px">
+            <label class="form-label" for="agentCwd">工作目录（agent 在这里读写代码）</label>
+            <div style="display:flex;gap:6px">
+              <input class="form-input" id="agentCwd" type="text" placeholder="例如 I:\llama-deploy\workspace" onchange="onAgentCwdChange()">
+              <button class="btn btn-ghost btn-sm" type="button" onclick="resetAgentCwd()" title="恢复默认隔离工作目录">📁 默认</button>
+            </div>
+          </div>
+          <div class="form-group" style="margin-bottom:8px">
+            <label class="form-label" for="agentShell">终端类型（快捷方式环境）</label>
+            <select class="form-input" id="agentShell" onchange="onAgentShellChange()">
+              <option value="auto">自动选择推荐终端</option>
+            </select>
+          </div>
         </div>
         <label style="display:flex;gap:8px;align-items:center;margin-bottom:10px;cursor:pointer">
           <input type="checkbox" id="agentVision" checked> 允许看图（截图、操作桌面软件、视频画面等）：视觉模块放 CPU，不占显存、不缩上下文，每张图多花几秒
         </label>
         <div class="form-hint" style="margin-bottom:8px">按用途选：要准 → <b>Codex</b>；要快 → <b>OpenCode</b>；
-          想边聊边确认 → <b>Qwen Code</b>；只改代码 → <b>Aider</b>。简介里的"实测"来自 agent_bench/ 测试题组。</div>
+          想边聊边确认 → <b>Qwen Code</b>；只改代码 → <b>Aider</b>。每张卡片支持「新对话」与「选择历史记录继续」。</div>
         <div id="agentButtons" style="display:flex;gap:10px;flex-wrap:wrap">加载中...</div>
+        <div id="agentSessionPanel" style="display:none;margin-top:12px;background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:12px">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+            <strong id="agentSessionTitle">历史聊天记录</strong>
+            <input class="form-input" id="agentSessionFilter" type="text" placeholder="按标题或目录筛选..." oninput="renderAgentSessions()" style="flex:1;min-width:160px;padding:5px 10px;font-size:12px">
+            <button class="btn btn-ghost btn-sm" type="button" onclick="refreshAgentSessions()">🔄 刷新</button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="closeAgentSessions()">✕ 关闭</button>
+          </div>
+          <div id="agentSessionList" style="max-height:300px;overflow-y:auto;display:grid;gap:8px"></div>
+        </div>
         <div id="agentState" class="form-hint" style="margin-top:8px"></div>
-        <div style="margin-top:10px">
-          <button class="btn btn-ghost" onclick="closeAgents()">⏹️ 关闭 agent 窗口并释放显存</button>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-ghost" type="button" onclick="closeAgents(false)">🪟 仅关闭 agent 窗口</button>
+          <button class="btn btn-ghost" type="button" onclick="closeAgents(true)">⏹️ 关闭窗口并释放显存</button>
         </div>
         <details style="margin-top:14px" ontoggle="if(this.open)loadBench()">
           <summary style="cursor:pointer;font-weight:600">📊 测试题组结果（最近几次 agent_bench）</summary>
@@ -4344,24 +4510,73 @@ async function loadEngineInfo(){
   if(rb)rb.disabled=!r.previous;
 }
 
-var agentPollTimer=null;
+var agentPollTimer=null,agentDefaultCwd='',agentNames={},activeSessionAgent='',agentSessionsCache=[];
+function selectedAgentShell(){
+  var sel=document.getElementById('agentShell');
+  return sel&&sel.value?sel.value:'auto';
+}
+function onAgentShellChange(){
+  try{localStorage.setItem('agentShell',selectedAgentShell())}catch(e){}
+}
+function onAgentCwdChange(){
+  var cwd=(document.getElementById('agentCwd').value||'').trim();
+  try{localStorage.setItem('agentCwd',cwd)}catch(e){}
+  loadAgents();
+}
+function resetAgentCwd(){
+  var cwd=document.getElementById('agentCwd');
+  if(cwd&&agentDefaultCwd){cwd.value=agentDefaultCwd;onAgentCwdChange();}
+}
 async function loadAgents(){
   var box=document.getElementById('agentButtons');if(!box)return;
-  var r=await api('/api/agents');if(!r||!r.agents){box.textContent='无法读取 agent 列表';return}
-  var cwd=document.getElementById('agentCwd');
-  if(cwd&&!cwd.value){var saved='';try{saved=localStorage.getItem('agentCwd')||''}catch(e){}
+  var cwdEl=document.getElementById('agentCwd');
+  var qCwd=cwdEl&&cwdEl.value?'?cwd='+encodeURIComponent(cwdEl.value.trim()):'';
+  var r=await api('/api/agents'+qCwd);if(!r||!r.agents){box.textContent='无法读取 agent 列表';return}
+  agentDefaultCwd=r.default_cwd||'';
+  if(cwdEl&&!cwdEl.value){var saved='';try{saved=localStorage.getItem('agentCwd')||''}catch(e){}
     var norm=function(p){return String(p||'').replace(/[\\/]+$/,'').toLowerCase()};
-    // 旧版默认是整个用户目录（会被浏览器记住）：agent 在里面会扫描/快照所有文件，换成专用工作目录
     if(norm(saved)===norm(r.home)||/^[a-z]:[\\/]?$/i.test(saved))saved='';
-    // 默认工作目录已从用户目录搬到项目内的 workspace/，浏览器记住的旧默认路径不再存在
     if(r.legacy_cwd&&norm(saved)===norm(r.legacy_cwd)){saved='';try{localStorage.removeItem('agentCwd')}catch(e){}}
-    cwd.value=saved||r.default_cwd||''}
-  box.style.display='grid';box.style.gridTemplateColumns='repeat(auto-fit,minmax(260px,1fr))';
+    cwdEl.value=saved||r.default_cwd||''}
+  var sel=document.getElementById('agentShell');
+  if(sel&&Array.isArray(r.shells)&&r.shells.length){
+    var savedShell='';try{savedShell=localStorage.getItem('agentShell')||''}catch(e){}
+    sel.innerHTML=r.shells.map(function(s){
+      var label=s.label+(s.recommended?'（推荐）':'')+(s.available?'':'（未安装）');
+      return '<option value="'+esc(s.id)+'"'+(s.available?'':' disabled')+'>'+esc(label)+'</option>';
+    }).join('');
+    var validSaved=r.shells.some(function(s){return s.id===savedShell&&s.available});
+    sel.value=validSaved?savedShell:(r.default_shell||r.shells[0].id);
+  }
+  var winBadge=document.getElementById('agentWinCount');
+  if(winBadge){
+    var wc=Number(r.running_windows||0);
+    winBadge.style.display=wc>0?'inline-block':'none';
+    winBadge.textContent='运行中窗口: '+wc;
+  }
+  agentNames={};
+  box.style.display='grid';box.style.gridTemplateColumns='repeat(auto-fit,minmax(270px,1fr))';
   box.innerHTML=r.agents.map(function(a){
-    var btn=a.installed
-      ?'<button class="btn '+(a.tag==='备用'?'btn-ghost':'btn-primary')+'" onclick="launchAgent('+esc(JSON.stringify(a.id))+')">▶️ '+esc(a.name)+(a.tag?'（'+esc(a.tag)+'）':'')+'</button>'
-      :'<button class="btn btn-ghost" title="'+esc(a.install)+'" onclick="copyText('+esc(JSON.stringify(a.install))+')">'+esc(a.name)+'（未安装，复制安装命令）</button>';
-    return '<div style="background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:10px">'+btn+
+    agentNames[a.id]=a.name;
+    var header='<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px">'+
+      '<strong>'+esc(a.name)+'</strong>'+
+      (a.tag?'<span class="tag '+(a.tag==='备用'?'tag-yellow':'tag-blue')+'">'+esc(a.tag)+'</span>':'')+
+      '</div>';
+    if(!a.installed){
+      return '<div style="background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:10px">'+header+
+        '<button class="btn btn-ghost btn-sm" title="'+esc(a.install)+'" onclick="copyText('+esc(JSON.stringify(a.install))+')">📋 复制安装命令</button>'+
+        '<div class="form-hint" style="margin-top:6px">'+esc(a.desc||'')+'</div></div>';
+    }
+    var cnt=Number(a.session_count||0);
+    var latest=a.latest_session;
+    var resumeLastBtn=latest
+      ?'<button class="btn btn-ghost btn-sm" type="button" title="'+esc((latest.updated_text?latest.updated_text+' · ':'')+(latest.title||''))+'" onclick="launchLatestAgent('+esc(JSON.stringify(a.id))+','+esc(JSON.stringify(latest.cwd_exists?(latest.cwd||''):''))+')">⏯️ 继续上次</button>'
+      :'';
+    var historyBtn='<button class="btn btn-ghost btn-sm" type="button" onclick="openAgentSessions('+esc(JSON.stringify(a.id))+')">🕒 历史'+(cnt?' ('+cnt+')':'')+'</button>';
+    var btns='<div style="display:flex;gap:6px;flex-wrap:wrap">'+
+      '<button class="btn '+(a.tag==='备用'?'btn-ghost':'btn-primary')+' btn-sm" type="button" onclick="launchAgent('+esc(JSON.stringify(a.id))+')">▶️ 新对话</button>'+
+      resumeLastBtn+historyBtn+'</div>';
+    return '<div style="background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:10px">'+header+btns+
       '<div class="form-hint" style="margin-top:6px">'+esc(a.desc||'')+'</div></div>';
   }).join('');
   renderAgentState(r.state);
@@ -4372,20 +4587,110 @@ function renderAgentState(st){
   if(st.state==='starting'){
     if(!agentPollTimer)agentPollTimer=setInterval(async function(){
       var r=await api('/api/agents');if(r&&r.state)renderAgentState(r.state);
+      if(r&&typeof r.running_windows==='number'){
+        var wb=document.getElementById('agentWinCount');
+        if(wb){wb.style.display=r.running_windows>0?'inline-block':'none';wb.textContent='运行中窗口: '+r.running_windows;}
+      }
     },2000);
-  }else if(agentPollTimer){clearInterval(agentPollTimer);agentPollTimer=null;pollStatus();}
+  }else if(agentPollTimer){clearInterval(agentPollTimer);agentPollTimer=null;pollStatus();loadAgents();}
 }
-async function closeAgents(){
-  if(!confirm('关闭本工具打开的所有 agent 窗口，并停止模型服务释放显存？'))return;
-  var r=await api('/api/agents/close','POST');
-  showToast((r&&r.message)||'操作完成',5000);renderAgentState({state:'idle'});setTimeout(pollStatus,1000);
+async function openAgentSessions(id){
+  activeSessionAgent=id;
+  var panel=document.getElementById('agentSessionPanel');
+  var titleEl=document.getElementById('agentSessionTitle');
+  var listEl=document.getElementById('agentSessionList');
+  var filterEl=document.getElementById('agentSessionFilter');
+  if(filterEl)filterEl.value='';
+  if(titleEl)titleEl.textContent=(agentNames[id]||id)+' · 历史聊天记录';
+  if(panel)panel.style.display='block';
+  if(listEl)listEl.innerHTML='<span class="form-hint">正在读取历史会话...</span>';
+  await refreshAgentSessions();
 }
-async function launchAgent(id){
+async function refreshAgentSessions(){
+  if(!activeSessionAgent)return;
+  var listEl=document.getElementById('agentSessionList');
   var cwd=(document.getElementById('agentCwd').value||'').trim();
-  try{localStorage.setItem('agentCwd',cwd)}catch(e){}
+  var r=await api('/api/agents/sessions?agent='+encodeURIComponent(activeSessionAgent)+'&cwd='+encodeURIComponent(cwd)+'&limit=40');
+  if(!r||r.status==='error'){
+    if(listEl)listEl.innerHTML='<span class="form-hint">读取失败：'+esc((r&&r.message)||'未知错误')+'</span>';
+    return;
+  }
+  agentSessionsCache=r.sessions||[];
+  renderAgentSessions();
+}
+function closeAgentSessions(){
+  activeSessionAgent='';agentSessionsCache=[];
+  var panel=document.getElementById('agentSessionPanel');
+  if(panel)panel.style.display='none';
+}
+function renderAgentSessions(){
+  var listEl=document.getElementById('agentSessionList');if(!listEl)return;
+  var kw=((document.getElementById('agentSessionFilter')||{}).value||'').trim().toLowerCase();
+  var items=agentSessionsCache.filter(function(s){
+    if(!kw)return true;
+    return (s.title||'').toLowerCase().indexOf(kw)>=0||(s.cwd||'').toLowerCase().indexOf(kw)>=0||(s.id||'').toLowerCase().indexOf(kw)>=0;
+  });
+  if(!items.length){
+    listEl.innerHTML='<span class="form-hint">'+(agentSessionsCache.length?'没有匹配的聊天记录':'当前隔离目录下还没有可恢复的历史对话')+'</span>';
+    return;
+  }
+  listEl.innerHTML=items.map(function(s,idx){
+    var cwdTag=s.cwd
+      ?(s.cwd_exists?'<span class="tag tag-blue" title="'+esc(s.cwd)+'">'+esc(s.cwd)+'</span>'
+        :'<span class="tag tag-red" title="原目录已不存在，将使用上方工作目录">原目录已不存在: '+esc(s.cwd)+'</span>')
+      :'';
+    var timeTag=s.updated_text?'<span class="tag tag-green">'+esc(s.updated_text)+'</span>':'';
+    var tokTag=s.tokens?'<span class="tag tag-yellow">'+esc(Math.round(s.tokens/1000)+'k tok')+'</span>':'';
+    return '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:6px">'+
+      '<div style="min-width:0;flex:1">'+
+        '<div style="font-weight:600;font-size:13px;word-break:break-word">'+esc(s.title||'(无标题对话)')+'</div>'+
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">'+timeTag+tokTag+cwdTag+'</div>'+
+      '</div>'+
+      '<button class="btn btn-primary btn-sm" type="button" onclick="launchSessionByIndex('+idx+')">▶️ 继续对话</button>'+
+    '</div>';
+  }).join('');
+  listEl._filtered=items;
+}
+function launchSessionByIndex(idx){
+  var listEl=document.getElementById('agentSessionList');
+  var s=listEl&&listEl._filtered&&listEl._filtered[idx];
+  if(!s)return;
+  var fallbackCwd=(document.getElementById('agentCwd').value||'').trim();
+  var targetCwd=(s.cwd&&s.cwd_exists)?s.cwd:fallbackCwd;
+  launchAgent(s.agent,{cwd:targetCwd,sessionId:s.id,sessionFile:s.session_file||''});
+}
+function launchLatestAgent(id,latestCwd){
+  var fallbackCwd=(document.getElementById('agentCwd').value||'').trim();
+  launchAgent(id,{cwd:latestCwd||fallbackCwd,resumeLast:true});
+}
+async function closeAgents(stopServer){
+  var stopSrv=(stopServer!==false);
+  var msg=stopSrv?'关闭本工具打开的所有 agent 窗口，并停止模型服务释放显存？':'仅关闭本工具打开的 agent 窗口（模型服务保持运行）？';
+  if(!confirm(msg))return;
+  var r=await api('/api/agents/close','POST',{stop_server:stopSrv});
+  showToast((r&&r.message)||'操作完成',5000);renderAgentState({state:'idle'});setTimeout(function(){pollStatus();loadAgents();},1000);
+}
+async function launchAgent(id,opts){
+  opts=opts||{};
+  var cwd=(opts.cwd!==undefined?String(opts.cwd):(document.getElementById('agentCwd').value||'')).trim();
+  if(!opts.sessionId&&!opts.resumeLast){
+    try{localStorage.setItem('agentCwd',cwd)}catch(e){}
+  }
   var vis=document.getElementById('agentVision');
-  var r=await api('/api/agents/launch','POST',{agent:id,cwd:cwd,vision:!!(vis&&vis.checked)});
-  if(!r||r.status==='error'){showToast((r&&r.message)||'启动失败',8000);return}
+  var payload={
+    agent:id,
+    cwd:cwd,
+    vision:!!(vis&&vis.checked),
+    shell:selectedAgentShell(),
+    session_id:opts.sessionId||'',
+    session_file:opts.sessionFile||'',
+    resume_last:!!opts.resumeLast
+  };
+  var r=await api('/api/agents/launch','POST',payload);
+  if(!r||r.status==='error'){
+    // 若会话原目录已失效导致恢复失败，尝试回退到当前输入框目录提示用户
+    showToast((r&&r.message)||'启动失败',8000);return;
+  }
   showToast(r.message,4000);
   renderAgentState({state:'starting',message:r.message});
 }

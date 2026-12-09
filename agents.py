@@ -1,16 +1,19 @@
 """一键用本地模型启动 agent 软件（Claude Code / Codex / Gemini CLI）。
 
 隔离原则：只影响本工具打开的那个终端窗口。
-- 环境变量只写进生成的启动器（.cmd / .sh），不改系统或用户级环境变量；
+- 环境变量只写进生成的启动器（.ps1 / .cmd / .sh），不改系统或用户级环境变量；
 - 每个 agent 使用 llama-deploy/agents/<id>/ 下独立的配置目录
   （CLAUDE_CONFIG_DIR / CODEX_HOME / GEMINI_CLI_HOME），官方的 ~/.claude、
   ~/.codex、~/.gemini 一个字节都不碰，登录状态和会话历史互不混用；
 - 平时直接运行 claude / codex / gemini，仍然走官方通道。
 """
+from datetime import datetime
 import json
 import os
 import platform
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -48,12 +51,122 @@ AGENTS = {
                "install": "npm install -g @google/gemini-cli"},
 }
 
+SHELL_LABELS = {
+    "pwsh": "PowerShell 7 (pwsh)",
+    "powershell": "Windows PowerShell",
+    "cmd": "CMD (传统终端)",
+    "sh": "POSIX Shell",
+}
+
 # 启动器里的值会被 cmd 解析，这些字符无法安全地写进 set 语句
 _UNSAFE_CHARS = set('"%\r\n')
+_UNSAFE_CONTROL_CHARS = set("\r\n\x00")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # 窗口标题前缀：「关闭 agent」按它找到本工具打开的窗口
 WINDOW_TITLE_PREFIX = "llama-deploy agent - "
 # cmd 按系统代码页（中文系统为 GBK）解析 .cmd 文件；mbcs 编解码器只在 Windows 上存在
 LAUNCHER_ENCODING = "mbcs" if os.name == "nt" else "utf-8"
+
+
+def _ps_quote(value: str) -> str:
+    """用单引号转义写入 PowerShell 脚本的字面量，避免任何变量插值。"""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def shell_executable(shell: str):
+    """返回指定终端可执行文件的路径；不可用返回 None。"""
+    key = (shell or "").strip().lower()
+    if key == "pwsh":
+        found = shutil.which("pwsh")
+        if found:
+            return Path(found)
+        for p in (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PowerShell" / "7" / "pwsh.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "PowerShell" / "7" / "pwsh.exe",
+        ):
+            if p.is_file():
+                return p
+        return None
+    if key == "powershell":
+        found = shutil.which("powershell")
+        if found:
+            return Path(found)
+        sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        p = sys_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        return p if p.is_file() else None
+    if key == "cmd":
+        found = shutil.which("cmd")
+        if found:
+            return Path(found)
+        comspec = Path(os.environ.get("ComSpec", r"C:\Windows\System32\cmd.exe"))
+        return comspec if comspec.is_file() else None
+    if key == "sh":
+        found = shutil.which("sh")
+        return Path(found) if found else None
+    return None
+
+
+def detect_shells() -> list:
+    """列出当前系统可用的终端类型。"""
+    if IS_WIN:
+        exes = {sid: shell_executable(sid) for sid in ("pwsh", "powershell", "cmd")}
+        rec = "pwsh" if exes["pwsh"] else ("powershell" if exes["powershell"] else "cmd")
+        return [
+            {
+                "id": sid,
+                "label": SHELL_LABELS[sid],
+                "available": exes[sid] is not None,
+                "path": str(exes[sid]) if exes[sid] else "",
+                "recommended": sid == rec,
+            }
+            for sid in ("pwsh", "powershell", "cmd")
+        ]
+    sh_exe = shell_executable("sh")
+    return [{
+        "id": "sh",
+        "label": SHELL_LABELS["sh"],
+        "available": True,
+        "path": str(sh_exe) if sh_exe else "/bin/sh",
+        "recommended": True,
+    }]
+
+
+def preferred_shell() -> str:
+    """返回当前机器默认推荐的终端类型。"""
+    if not IS_WIN:
+        return "sh"
+    if shell_executable("pwsh"):
+        return "pwsh"
+    if shell_executable("powershell"):
+        return "powershell"
+    return "cmd"
+
+
+def resolve_shell(shell=None, *, require_available: bool = False) -> str:
+    """解析并校验终端类型。shell=None 保持与旧版一致（Windows 下默认 cmd）。"""
+    if shell is None:
+        resolved = "cmd" if IS_WIN else "sh"
+    else:
+        raw = str(shell).strip().lower()
+        if raw in ("", "auto"):
+            resolved = preferred_shell()
+        elif IS_WIN and raw in ("pwsh", "powershell", "cmd"):
+            resolved = raw
+        elif not IS_WIN and raw == "sh":
+            resolved = "sh"
+        else:
+            raise ValueError(f"当前系统不支持终端类型: {shell}")
+    if require_available and shell_executable(resolved) is None:
+        raise ValueError(f"终端不可用或未安装: {resolved}")
+    return resolved
+
+
+def launcher_filename(agent: str, shell=None, resume: bool = False) -> str:
+    """返回对应终端与用途的启动器文件名（续聊独立成文件，不覆盖新对话快捷方式）。"""
+    resolved = resolve_shell(shell)
+    ext = ".ps1" if resolved in ("pwsh", "powershell") else (".cmd" if resolved == "cmd" else ".sh")
+    suffix = "-resume" if resume else ""
+    return f"launch-{agent}{suffix}{ext}"
 
 
 def find_tool_dirs() -> list:
@@ -174,6 +287,41 @@ def command_args(agent: str, home: Path, alias: str) -> list:
     return []
 
 
+def resume_args(
+    agent: str,
+    home: Path,
+    alias: str,
+    session_id: str = "",
+    *,
+    resume_last: bool = False,
+    session_file: str = "",
+) -> list:
+    """构建恢复历史聊天记录的命令行参数。"""
+    base = command_args(agent, home, alias)
+    sid = (session_id or "").strip()
+    sfile = (session_file or "").strip()
+    if not (sid or sfile or resume_last):
+        return base
+    if agent == "codex":
+        return ["resume", *base, "--last" if resume_last else sid]
+    if agent in ("claude", "qwen"):
+        return [*base, "--continue"] if resume_last else [*base, "--resume", sid]
+    if agent == "opencode":
+        return [*base, "--continue"] if resume_last else [*base, "--session", sid]
+    if agent == "gemini":
+        if resume_last:
+            return [*base, "--resume", "latest"]
+        if sfile:
+            return [*base, "--session-file", sfile]
+        return [*base, "--resume", sid]
+    if agent == "aider":
+        args = [*base, "--restore-chat-history"]
+        if sfile:
+            args += ["--chat-history-file", sfile]
+        return args
+    return base
+
+
 def codex_config(gateway: str, alias: str, n_ctx: int) -> str:
     # Codex 0.15x 起只支持 Responses 协议（wire_api = "chat" 已移除），网关的 /v1/responses 对应它
     return (
@@ -188,6 +336,8 @@ def codex_config(gateway: str, alias: str, n_ctx: int) -> str:
         f'base_url = "{gateway}/v1"\n'
         'wire_api = "responses"\n'
         'env_key = "LLAMA_DEPLOY_API_KEY"\n'
+        "stream_idle_timeout_ms = 600000\n"
+        "stream_max_retries = 3\n"
         + (
             # Windows 上不配沙箱时，workspace-write 会被强制降为只读（"read-only under a managed
             # profile"），Codex 改不了任何文件、命令也被拒绝。unelevated 沙箱无需管理员提权，实测可写工作目录。
@@ -309,18 +459,105 @@ def validate_cwd(cwd: str) -> Path:
     return path
 
 
-def write_launcher(base_dir: Path, agent: str, env: dict, cwd: Path, args: list = (), extra_path: list = ()) -> Path:
-    """生成可重复双击使用的启动器。环境变量只在这个窗口的进程里生效。"""
+def _gateway_start_command(base_dir: Path) -> str:
+    compat = base_dir / "compat.py"
+    if not compat.exists() or _UNSAFE_CHARS & set(sys.executable + str(compat)):
+        return ""
+    return f'"{sys.executable}" "{compat}" start'
+
+
+def write_launcher(
+    base_dir: Path,
+    agent: str,
+    env: dict,
+    cwd: Path,
+    args: list = (),
+    extra_path: list = (),
+    *,
+    shell=None,
+    filename: str = "",
+    upstream_url: str = "",
+    gateway_url: str = "",
+) -> Path:
+    """生成可重复双击或由管理器拉起的启动器。环境变量只在这个窗口的进程里生效。"""
+    resolved_shell = resolve_shell(shell)
     env = {**env, **git_isolation_env(cwd)}
-    for key, value in list(env.items()) + [("args", a) for a in args]:
-        if _UNSAFE_CHARS & set(value):
+    is_ps = resolved_shell in ("pwsh", "powershell")
+    unsafe = _UNSAFE_CONTROL_CHARS if (is_ps or resolved_shell == "sh") else _UNSAFE_CHARS
+    for key, value in list(env.items()) + [("args", str(a)) for a in args]:
+        if not _ENV_KEY_RE.fullmatch(key) and key != "args":
+            raise ValueError(f"环境变量名不合法: {key}")
+        if unsafe & set(str(value)):
             raise ValueError(f"{key} 的值含有无法安全写入启动器的字符")
+    for label, extra in (("upstream_url", upstream_url), ("gateway_url", gateway_url)):
+        if _UNSAFE_CONTROL_CHARS & set(extra or ""):
+            raise ValueError(f"{label} 含有控制字符")
+
     name = AGENTS[agent]["name"]
     command = AGENTS[agent]["command"]
     base_command = command
     out_dir = base_dir / "agents"
     out_dir.mkdir(parents=True, exist_ok=True)
-    if IS_WIN:
+    target_name = filename or launcher_filename(agent, resolved_shell)
+    path = out_dir / target_name
+
+    if is_ps:
+        is_resume = "-resume" in target_name
+        lines = [
+            "# 由 llama-deploy 生成；环境变量与目录设置仅作用于当前终端窗口",
+            "$ErrorActionPreference = 'Continue'",
+            "try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}",
+            f"try {{ $Host.UI.RawUI.WindowTitle = {_ps_quote(WINDOW_TITLE_PREFIX + name)} }} catch {{}}",
+        ]
+        for k, v in env.items():
+            if v == "":
+                lines.append(f"Remove-Item -Path {_ps_quote('Env:' + k)} -ErrorAction SilentlyContinue")
+            else:
+                lines.append(f"$env:{k} = {_ps_quote(v)}")
+        lines.append(f"$env:PWD = {_ps_quote(str(cwd))}")
+        for tool_dir in extra_path:
+            td = str(tool_dir).strip()
+            if td and not (_UNSAFE_CONTROL_CHARS & set(td)):
+                lines.append(
+                    f"$__llamaAddPath = {_ps_quote(td)}; "
+                    "if ($__llamaAddPath -and (($env:PATH -split ';') -notcontains $__llamaAddPath)) "
+                    "{ $env:PATH = \"$env:PATH;$__llamaAddPath\" }"
+                )
+        lines.append(f"Set-Location -LiteralPath {_ps_quote(str(cwd))}")
+        banner = (
+            f"{name} 正在使用本地模型"
+            + ("（恢复历史对话；仅此窗口生效；平时直接运行 " if is_resume else "（仅此窗口生效；平时直接运行 ")
+            + f"{base_command} 仍走官方）"
+        )
+        lines.append(f"Write-Host {_ps_quote(banner)} -ForegroundColor Cyan")
+        compat = base_dir / "compat.py"
+        if compat.exists():
+            lines.append(
+                f"& {_ps_quote(sys.executable)} {_ps_quote(str(compat))} 'start' *> $null"
+            )
+            lines.append(
+                "if ($LASTEXITCODE -ne 0) { "
+                "Write-Host '[警告] 兼容网关启动失败，请在管理器里查看网关日志 (.compat-server.log)' -ForegroundColor Yellow "
+                "}"
+            )
+        if upstream_url:
+            props_url = upstream_url.rstrip("/") + "/props"
+            lines.append(
+                f"try {{ $null = Invoke-WebRequest -UseBasicParsing -Uri {_ps_quote(props_url)} "
+                "-TimeoutSec 2 -ErrorAction Stop } catch { "
+                "Write-Host '[警告] 本地模型服务未响应，请确认模型服务已在管理器启动，否则 agent 会一直等待重连' -ForegroundColor Yellow }"
+            )
+        ps_args = " ".join(_ps_quote(str(a)) for a in args)
+        lines.append(f"& {_ps_quote(base_command)}" + (f" {ps_args}" if ps_args else ""))
+        lines.append(
+            f"if ($LASTEXITCODE -ne 0) {{ Write-Host ('[提示] ' + {_ps_quote(name)} + "
+            f"' 已退出 (退出码: ' + $LASTEXITCODE + ')') -ForegroundColor Yellow }}"
+        )
+        with open(path, "w", encoding="utf-8-sig", errors="replace", newline="") as f:
+            f.write("\r\n".join(lines) + "\r\n")
+        return path
+
+    if IS_WIN and resolved_shell == "cmd":
         # 不切换到 UTF-8 代码页（chcp 65001）：Windows 10 旧版控制台在该模式下，Qwen Code 这类
         # 全屏终端界面写屏会报 "write UNKNOWN" 直接闪退。启动器改用系统代码页（中文系统为 GBK）保存。
         lines = ["@echo off", f"title {WINDOW_TITLE_PREFIX}{name}"]
@@ -331,7 +568,7 @@ def write_launcher(base_dir: Path, agent: str, env: dict, cwd: Path, args: list 
         for tool_dir in extra_path:
             if not (_UNSAFE_CHARS & set(str(tool_dir))):
                 lines.append(f'set "PATH=%PATH%;{tool_dir}"')
-        command = " ".join([command] + [f'"{a}"' if " " in a else a for a in args])
+        cmd_line = " ".join([command] + [f'"{a}"' if " " in str(a) else str(a) for a in args])
         lines += [f'cd /d "{cwd}"',
                   f"echo {name} 正在使用本地模型（仅此窗口生效；平时直接运行 {base_command} 仍走官方）"]
         # 重启电脑后直接双击启动器时网关不在运行，Codex 只会一直显示
@@ -339,38 +576,39 @@ def write_launcher(base_dir: Path, agent: str, env: dict, cwd: Path, args: list 
         gateway_start = _gateway_start_command(base_dir)
         if gateway_start:
             lines.append(f'{gateway_start} >nul 2>&1 || echo 兼容网关启动失败，请在管理器里查看网关日志')
-        lines.append(command)
-        path = out_dir / f"launch-{agent}.cmd"
+        lines.append(cmd_line)
         # newline="" 原样写入：否则 Windows 文本模式会把 \n 再转一次，变成 \r\r\n
         with open(path, "w", encoding=LAUNCHER_ENCODING, errors="replace", newline="") as f:
             f.write("\r\n".join(lines) + "\r\n")
-    else:
-        import shlex
-        lines = ["#!/bin/sh"]
-        lines += [f"unset {k}" if v == "" else f"export {k}={shlex.quote(v)}" for k, v in env.items()]
-        lines.append(f"cd {shlex.quote(str(cwd))}")
-        if (base_dir / "compat.py").exists():
-            lines.append(f"{shlex.quote(sys.executable)} {shlex.quote(str(base_dir / 'compat.py'))} start >/dev/null 2>&1"
-                         " || echo 'compat gateway failed to start; check .compat-server.log'")
-        lines.append("exec " + " ".join([command] + [shlex.quote(a) for a in args]))
-        path = out_dir / f"launch-{agent}.sh"
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        path.chmod(0o755)
+        return path
+
+    import shlex
+    lines = ["#!/bin/sh"]
+    lines += [f"unset {k}" if v == "" else f"export {k}={shlex.quote(v)}" for k, v in env.items()]
+    lines.append(f"cd {shlex.quote(str(cwd))}")
+    if (base_dir / "compat.py").exists():
+        lines.append(f"{shlex.quote(sys.executable)} {shlex.quote(str(base_dir / 'compat.py'))} start >/dev/null 2>&1"
+                     " || echo 'compat gateway failed to start; check .compat-server.log'")
+    lines.append("exec " + " ".join([command] + [shlex.quote(str(a)) for a in args]))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.chmod(0o755)
     return path
 
 
-def _gateway_start_command(base_dir: Path) -> str:
-    compat = base_dir / "compat.py"
-    if not compat.exists() or _UNSAFE_CHARS & set(sys.executable + str(compat)):
-        return ""
-    return f'"{sys.executable}" "{compat}" start'
-
-
-def open_terminal(launcher: Path):
+def open_terminal(launcher: Path, shell: str = ""):
     """在新终端窗口里运行启动器。"""
     if IS_WIN:
-        subprocess.Popen(["cmd.exe", "/c", "start", "", "cmd.exe", "/k", str(launcher)],
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        is_ps = launcher.suffix.lower() == ".ps1" or shell in ("pwsh", "powershell")
+        new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        if is_ps:
+            target = shell if shell in ("pwsh", "powershell") else preferred_shell()
+            exe = shell_executable(target) or shell_executable("powershell") or Path("powershell.exe")
+            subprocess.Popen(
+                [str(exe), "-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", str(launcher)],
+                creationflags=new_console,
+            )
+        else:
+            subprocess.Popen(["cmd.exe", "/k", str(launcher)], creationflags=new_console)
         return
     if platform.system() == "Darwin":
         subprocess.Popen(["open", "-a", "Terminal", str(launcher)])
@@ -383,24 +621,35 @@ def open_terminal(launcher: Path):
 
 
 def agent_window_pids(base_dir: Path) -> list:
-    """本工具打开的 agent 窗口（cmd.exe /k <base>\\agents\\launch-*.cmd）的 PID。
+    """本工具打开的 agent 窗口（cmd.exe / pwsh.exe / powershell.exe 运行 agents\\launch-*）的 PID。
 
     按命令行识别而不是窗口标题：Qwen Code 等启动后会改写窗口标题（实测变成 "npm view ..."）。
     """
     if not IS_WIN:
         return []
     marker = str(base_dir / "agents" / "launch-").lower()
-    script = ("Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | "
-              "ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.CommandLine }")
+    ps_exe = shell_executable("pwsh") or shell_executable("powershell") or Path("powershell")
+    script = (
+        "Get-CimInstance Win32_Process "
+        "-Filter \"Name='cmd.exe' OR Name='pwsh.exe' OR Name='powershell.exe'\" | "
+        "ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.CommandLine }"
+    )
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", script],
-                             capture_output=True, text=True, errors="replace", timeout=20).stdout
+        out = subprocess.run(
+            [str(ps_exe), "-NoProfile", "-Command", script],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
     except Exception:
         return []
+    self_pid = os.getpid()
     pids = []
     for line in out.splitlines():
         pid, _, cmdline = line.partition("|")
-        if pid.strip().isdigit() and marker in cmdline.lower():
+        if pid.strip().isdigit() and int(pid) != self_pid and marker in cmdline.lower():
             pids.append(int(pid))
     return pids
 
@@ -409,5 +658,438 @@ def close_agent_windows(base_dir: Path) -> int:
     """关闭本工具打开的 agent 窗口，连同窗口里的 agent 进程树。返回关闭的窗口数。"""
     pids = agent_window_pids(base_dir)
     for pid in pids:
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     return len(pids)
+
+
+# ── 历史聊天记录发现 ──────────────────────────────────────────────────────────
+
+def _clean_path(raw: str) -> str:
+    text = (raw or "").strip()
+    if text.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + text[8:]
+    if text.startswith("\\\\?\\"):
+        return text[4:]
+    return text
+
+
+def _clean_title(text: str, max_len: int = 120) -> str:
+    collapsed = " ".join(str(text or "").split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 1].rstrip() + "…"
+
+
+def _format_ts(ts: float) -> str:
+    if not ts or ts <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _parse_ts(value) -> float:
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num / 1000.0 if num > 1e12 else num
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    if text.isdigit():
+        num = float(text)
+        return num / 1000.0 if num > 1e12 else num
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _extract_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return " ".join(parts)
+    if isinstance(content, dict):
+        if isinstance(content.get("parts"), list):
+            return _extract_text(content["parts"])
+        if isinstance(content.get("content"), (str, list)):
+            return _extract_text(content["content"])
+        if isinstance(content.get("text"), str):
+            return content["text"]
+    return ""
+
+
+def _make_session(
+    agent: str,
+    session_id: str,
+    title: str,
+    cwd: str,
+    updated_at: float,
+    *,
+    tokens: int = 0,
+    session_file: str = "",
+) -> dict:
+    clean_cwd = _clean_path(cwd)
+    cwd_exists = bool(clean_cwd and Path(clean_cwd).is_dir())
+    return {
+        "id": str(session_id),
+        "agent": agent,
+        "title": _clean_title(title) or "(无标题对话)",
+        "cwd": clean_cwd,
+        "cwd_exists": cwd_exists,
+        "updated_at": float(updated_at or 0.0),
+        "updated_text": _format_ts(float(updated_at or 0.0)),
+        "tokens": int(tokens or 0),
+        "session_file": session_file,
+        "resumable": True,
+    }
+
+
+def _list_codex_sessions(home: Path, limit: int) -> list:
+    def _state_num(p: Path) -> int:
+        m = re.search(r"(\d+)", p.stem)
+        return int(m.group(1)) if m else -1
+
+    dbs = sorted(home.glob("state_*.sqlite"), key=_state_num, reverse=True)
+    if (home / "state.sqlite").is_file():
+        dbs.append(home / "state.sqlite")
+    results = []
+    seen = set()
+    for db in dbs:
+        try:
+            con = sqlite3.connect(f"file:{db.resolve().as_posix()}?mode=ro", uri=True, timeout=1.0)
+        except Exception:
+            continue
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(threads)")}
+            if not {"id", "cwd", "updated_at"}.issubset(cols):
+                continue
+            name_expr = "name" if "name" in cols else "''"
+            title_expr = "title" if "title" in cols else "''"
+            first_expr = "first_user_message" if "first_user_message" in cols else "''"
+            tok_expr = "tokens_used" if "tokens_used" in cols else "0"
+            arch_clause = "WHERE COALESCE(archived, 0) = 0" if "archived" in cols else ""
+            sql = (
+                f"SELECT id, cwd, {name_expr}, {title_expr}, {first_expr}, updated_at, {tok_expr} "
+                f"FROM threads {arch_clause} ORDER BY updated_at DESC LIMIT ?"
+            )
+            for sid, cwd, name, title, first_msg, updated_at, tokens in con.execute(sql, (limit,)):
+                if not sid or sid in seen:
+                    continue
+                seen.add(sid)
+                label = name or title or first_msg or sid[:8]
+                results.append(
+                    _make_session("codex", sid, label, cwd or "", _parse_ts(updated_at), tokens=tokens or 0)
+                )
+        except Exception:
+            pass
+        finally:
+            con.close()
+        if results:
+            break
+    if results:
+        return results
+
+    idx = home / "session_index.jsonl"
+    if idx.is_file():
+        try:
+            for line in idx.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                d = json.loads(line)
+                sid = d.get("id") or d.get("sessionId") or ""
+                if sid and sid not in seen:
+                    seen.add(sid)
+                    results.append(_make_session(
+                        "codex", sid, d.get("thread_name") or d.get("title") or sid[:8],
+                        d.get("cwd") or "", _parse_ts(d.get("updated_at")),
+                    ))
+        except Exception:
+            pass
+    return results
+
+
+def _list_claude_sessions(home: Path, limit: int) -> list:
+    by_id = {}
+    hist = home / "history.jsonl"
+    if hist.is_file():
+        try:
+            for line in hist.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                sid = (d.get("sessionId") or "").strip()
+                if not sid:
+                    continue
+                ts = _parse_ts(d.get("timestamp"))
+                title = str(d.get("display") or "").strip()
+                cwd = str(d.get("project") or "").strip()
+                cur = by_id.get(sid)
+                if cur is None:
+                    by_id[sid] = {"title": title, "cwd": cwd, "updated_at": ts}
+                else:
+                    if not cur["title"] and title:
+                        cur["title"] = title
+                    if ts > cur["updated_at"]:
+                        cur["updated_at"] = ts
+                    if not cur["cwd"] and cwd:
+                        cur["cwd"] = cwd
+        except Exception:
+            pass
+
+    proj_root = home / "projects"
+    if proj_root.is_dir():
+        files = sorted(proj_root.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:100]
+        for f in files:
+            sid = f.stem
+            if sid in by_id:
+                continue
+            try:
+                mtime = f.stat().st_mtime
+                title, cwd = "", ""
+                for line in f.read_text(encoding="utf-8", errors="replace").splitlines()[:40]:
+                    if not line.strip():
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not cwd and d.get("cwd"):
+                        cwd = str(d["cwd"])
+                    if not title and d.get("type") == "user":
+                        title = _extract_text(d.get("message") or d.get("content"))
+                    if title and cwd:
+                        break
+                by_id[sid] = {"title": title or sid[:8], "cwd": cwd, "updated_at": mtime}
+            except Exception:
+                continue
+
+    return [
+        _make_session("claude", sid, info["title"], info["cwd"], info["updated_at"])
+        for sid, info in by_id.items()
+    ]
+
+
+def _list_qwen_sessions(home: Path, limit: int) -> list:
+    proj_root = home / "projects"
+    if not proj_root.is_dir():
+        return []
+    files = sorted(proj_root.glob("*/chats/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:100]
+    results = []
+    for f in files:
+        try:
+            st = f.stat()
+            if st.st_size == 0:
+                continue
+            sid = f.stem
+            cwd = ""
+            title = ""
+            latest_ts = st.st_mtime
+            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("sessionId"):
+                    sid = str(d["sessionId"])
+                if not cwd and d.get("cwd"):
+                    cwd = str(d["cwd"])
+                ts = _parse_ts(d.get("timestamp"))
+                if ts > latest_ts:
+                    latest_ts = ts
+                if not title and d.get("type") == "user":
+                    text = _extract_text(d.get("message") or d.get("content"))
+                    if text.strip():
+                        title = text
+            results.append(_make_session("qwen", sid, title or sid[:8], cwd, latest_ts))
+        except Exception:
+            continue
+    return results
+
+
+def _list_gemini_sessions(home: Path, limit: int) -> list:
+    tmp_root = home / ".gemini" / "tmp"
+    if not tmp_root.is_dir():
+        return []
+    files = sorted(tmp_root.glob("*/chats/session-*.json*"), key=lambda p: p.stat().st_mtime, reverse=True)[:100]
+    results = []
+    for f in files:
+        try:
+            st = f.stat()
+            if st.st_size == 0:
+                continue
+            proj_file = f.parent.parent / ".project_root"
+            cwd = proj_file.read_text(encoding="utf-8", errors="replace").strip() if proj_file.is_file() else ""
+            sid = ""
+            updated_at = st.st_mtime
+            title = ""
+            raw = f.read_text(encoding="utf-8", errors="replace")
+            if f.suffix == ".json":
+                doc = json.loads(raw)
+                sid = str(doc.get("sessionId") or f.stem)
+                updated_at = _parse_ts(doc.get("lastUpdated") or doc.get("startTime")) or updated_at
+                for msg in doc.get("messages") or []:
+                    if isinstance(msg, dict) and msg.get("type") == "user":
+                        text = _extract_text(msg.get("content")).strip()
+                        if text and not text.startswith("<session_context>"):
+                            title = text
+                            break
+            else:
+                for line in raw.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not sid and d.get("sessionId"):
+                        sid = str(d["sessionId"])
+                    for ts_key in ("lastUpdated", "startTime", "timestamp"):
+                        ts = _parse_ts(d.get(ts_key))
+                        if ts > updated_at:
+                            updated_at = ts
+                    if "$set" in d and isinstance(d["$set"], dict):
+                        s = d["$set"]
+                        ts = _parse_ts(s.get("lastUpdated"))
+                        if ts > updated_at:
+                            updated_at = ts
+                        if not title and isinstance(s.get("messages"), list):
+                            for msg in s["messages"]:
+                                if isinstance(msg, dict) and msg.get("type") == "user":
+                                    text = _extract_text(msg.get("content")).strip()
+                                    if text and not text.startswith("<session_context>"):
+                                        title = text
+                                        break
+                    elif not title and d.get("type") == "user":
+                        text = _extract_text(d.get("content")).strip()
+                        if text and not text.startswith("<session_context>"):
+                            title = text
+            if sid:
+                results.append(
+                    _make_session("gemini", sid, title or sid[:8], cwd, updated_at, session_file=str(f))
+                )
+        except Exception:
+            continue
+    return results
+
+
+def _list_opencode_sessions(home: Path, limit: int) -> list:
+    db = home / "xdg" / "data" / "opencode" / "opencode.db"
+    if not db.is_file():
+        return []
+    results = []
+    try:
+        con = sqlite3.connect(f"file:{db.resolve().as_posix()}?mode=ro", uri=True, timeout=1.0)
+    except Exception:
+        return []
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(session)")}
+        if not {"id", "directory", "title", "time_updated"}.issubset(cols):
+            return []
+        where = []
+        if "time_archived" in cols:
+            where.append("time_archived IS NULL")
+        if "parent_id" in cols:
+            where.append("parent_id IS NULL")
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        tok_expr = (
+            "COALESCE(tokens_input, 0) + COALESCE(tokens_output, 0)"
+            if {"tokens_input", "tokens_output"}.issubset(cols)
+            else "0"
+        )
+        sql = f"SELECT id, directory, title, time_updated, {tok_expr} FROM session {where_sql} ORDER BY time_updated DESC LIMIT ?"
+        for sid, cwd, title, updated_at, tokens in con.execute(sql, (limit,)):
+            if sid:
+                results.append(_make_session(
+                    "opencode", sid, title or sid[:8], cwd or "", _parse_ts(updated_at), tokens=tokens or 0,
+                ))
+    except Exception:
+        pass
+    finally:
+        con.close()
+    return results
+
+
+def _list_aider_sessions(cwd=None) -> list:
+    candidates = []
+    if cwd:
+        candidates.append(Path(cwd))
+    candidates.append(default_workspace())
+    seen_dirs = set()
+    results = []
+    for folder in candidates:
+        try:
+            resolved = folder.resolve()
+        except Exception:
+            continue
+        key = str(resolved).lower() if IS_WIN else str(resolved)
+        if key in seen_dirs or not resolved.is_dir():
+            continue
+        seen_dirs.add(key)
+        hist = resolved / ".aider.chat.history.md"
+        if not hist.is_file():
+            continue
+        try:
+            st = hist.stat()
+            if st.st_size <= 0:
+                continue
+            lines = hist.read_text(encoding="utf-8", errors="replace").splitlines()
+            prompts = [ln[5:].strip() for ln in lines if ln.startswith("#### ") and ln[5:].strip()]
+            title = prompts[-1] if prompts else "Aider 历史对话"
+            results.append(_make_session(
+                "aider", f"aider:{resolved.name}", title, str(resolved), st.st_mtime, session_file=str(hist),
+            ))
+        except Exception:
+            continue
+    return results
+
+
+def list_sessions(base_dir: Path, agent: str, cwd=None, limit: int = 30) -> list:
+    """扫描隔离目录内的 agent 历史聊天记录，按最近更新时间倒序返回。"""
+    if agent not in AGENTS:
+        raise ValueError(f"未知 agent: {agent}")
+    cap = max(1, min(int(limit or 30), 200))
+    home = agent_home(base_dir, agent)
+    if agent == "codex":
+        items = _list_codex_sessions(home, cap)
+    elif agent == "claude":
+        items = _list_claude_sessions(home, cap)
+    elif agent == "qwen":
+        items = _list_qwen_sessions(home, cap)
+    elif agent == "gemini":
+        items = _list_gemini_sessions(home, cap)
+    elif agent == "opencode":
+        items = _list_opencode_sessions(home, cap)
+    elif agent == "aider":
+        items = _list_aider_sessions(cwd)
+    else:
+        items = []
+
+    dedup = {}
+    for item in items:
+        key = (item["id"], item["session_file"])
+        prev = dedup.get(key)
+        if prev is None or item["updated_at"] > prev["updated_at"]:
+            dedup[key] = item
+    ordered = sorted(dedup.values(), key=lambda x: x["updated_at"], reverse=True)
+    return ordered[:cap]

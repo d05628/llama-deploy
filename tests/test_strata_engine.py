@@ -344,6 +344,28 @@ class Qwen4TuningTests(unittest.TestCase):
             with mock.patch("subprocess.run", return_value=unrelated):
                 self.assertFalse(strata_engine.runtime_running())
 
+    def test_flash_next_launch_args_apply_dflash2_adaptive_and_gpu_modes(self):
+        model = Path("models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf")
+        # Qwen4-specific server.qwen4_multi_gpu='off' must not force Flash-Next onto single GPU when gpu.multi_gpu is unset.
+        cfg_2gpu = {"server": {"ctx_size": 131072, "qwen4_multi_gpu": "off"}}
+        args_2gpu = strata_engine.launch_args(cfg_2gpu, model, False, GPUS, displays={1})
+        joined_2gpu = " ".join(args_2gpu)
+        self.assertEqual(args_2gpu[args_2gpu.index("--drafting") + 1], "dflash2")
+        self.assertEqual(args_2gpu[args_2gpu.index("--kv") + 1], "int8")
+        self.assertEqual(args_2gpu[args_2gpu.index("--gpu-roles") + 1], "1=main,0=helper")
+        self.assertIn("--set kv-resident=32768", joined_2gpu)
+        self.assertIn("--set adapt-every=1", joined_2gpu)
+        self.assertIn("--set adapt-swaps=80", joined_2gpu)
+        self.assertIn("--set adapt-decay=0.97", joined_2gpu)
+        self.assertIn(f"--set vram-reserve-mib={strata_engine.QWEN4_DISPLAY_RESERVE_MIB}", joined_2gpu)
+        self.assertNotIn("adapt-async=1", joined_2gpu)
+
+        cfg_1gpu = {"server": {"ctx_size": 65536}, "gpu": {"multi_gpu": "off"}}
+        args_1gpu = strata_engine.launch_args(cfg_1gpu, model, False, GPUS, displays={1})
+        joined_1gpu = " ".join(args_1gpu)
+        self.assertEqual(args_1gpu[args_1gpu.index("--gpu-roles") + 1], "1=main,0=off")
+        self.assertIn("--set adapt-async=1", joined_1gpu)
+
 
 if __name__ == "__main__":
     unittest.main()

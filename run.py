@@ -1923,7 +1923,7 @@ def cmd_strata_background(cfg: dict, model: Path, vision=False, agent=False) -> 
     managed = MODELS_DIR / "qwen4-35b-a3b" / model.name
     if qwen4 and managed.is_file():
         model = managed
-    if qwen4:
+    if qwen4 or strata_engine.is_qwen38_flash_next(model):
         strata_engine.sync_run_defaults(cfg, agent=agent)
     gpu = accel((cfg.get("gpu") or {}).get("backend", "auto"))
     args = strata_engine.launch_args(cfg, model, vision, gpu.get("gpus", []), agent=agent)

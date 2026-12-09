@@ -174,6 +174,11 @@ def is_qwen4_native(model: Path) -> bool:
     return any(low == f"qwen4-35b-a3b-{tier}.strata" for tier in QWEN4_NATIVE_TIERS)
 
 
+def is_qwen38_flash_next(model: Path) -> bool:
+    low = model.name.lower()
+    return "flash-next" in low or "flash_next" in low
+
+
 def qwen4_build(model: Path) -> str:
     if quant := qwen4_gguf_quant(model):
         return quant
@@ -423,6 +428,28 @@ def launch_args(cfg: dict, model: Path, vision: bool, gpus: list, displays: set 
                 args += ["--set", f"vram-reserve-mib={custom_reserve}"]
             elif main is not None and main["index"] in (display_gpus() if displays is None else displays):
                 args += ["--set", f"vram-reserve-mib={QWEN4_DISPLAY_RESERVE_MIB}"]
+        return command(*args)
+    if is_qwen38_flash_next(model):
+        multi_mode = str((cfg.get("gpu") or {}).get("multi_gpu") or "auto").strip().lower()
+        single_gpu = multi_mode == "off"
+        args += ["--drafting", "dflash2", "--kv", "int8",
+                 "--set", f"kv-resident={32768 if context >= 65536 else 'off'}",
+                 "--set", f"conversation-cache-mib={QWEN4_DEFAULT_CONV_CACHE_MIB}",
+                 "--set", "adapt-every=1", "--set", "adapt-swaps=80", "--set", "adapt-decay=0.97"]
+        if single_gpu:
+            args += ["--set", "adapt-async=1"]
+            usable = [g for g in gpus if g.get("index") is not None]
+            main_g = main_gpu(usable)
+            if len(usable) >= 2 and main_g is not None:
+                roles = ",".join([f"{main_g['index']}=main"] + [f"{g['index']}=off" for g in usable if g is not main_g])
+                args += ["--gpu-roles", roles]
+        else:
+            roles = gpu_roles(gpus)
+            if roles:
+                args += ["--gpu-roles", roles]
+        main = main_gpu(gpus)
+        if main is not None and main["index"] in (display_gpus() if displays is None else displays):
+            args += ["--set", f"vram-reserve-mib={QWEN4_DISPLAY_RESERVE_MIB}"]
         return command(*args)
     roles = gpu_roles(gpus)
     if roles:

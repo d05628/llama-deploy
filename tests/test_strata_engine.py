@@ -228,5 +228,109 @@ class EngineSelectionTests(unittest.TestCase):
         self.assertIsNone(self.pick("strata", available=False))
 
 
+class Qwen4TuningTests(unittest.TestCase):
+    def test_qwen4_gguf_quants_and_native_tiers_classification(self):
+        self.assertEqual(
+            strata_engine.QWEN4_GGUF_QUANTS,
+            ("ud-iq3_xxs", "ud-iq4_xs", "ud-q4_k_xl", "ud-q5_k_xl", "ud-q6_k_xl", "ud-q8_k_xl"),
+        )
+        self.assertEqual(strata_engine.QWEN4_NATIVE_TIERS, ("compact", "balanced", "ultra"))
+        for quant in strata_engine.QWEN4_GGUF_QUANTS:
+            model = Path(f"models/Qwen4-35B-A3B-{quant.upper()}-00001-of-00002.gguf")
+            self.assertEqual(strata_engine.qwen4_gguf_quant(model), quant)
+            self.assertTrue(strata_engine.is_qwen4_gguf(model))
+            self.assertFalse(strata_engine.is_qwen4_native(model))
+            self.assertEqual(strata_engine.qwen4_build(model), quant)
+        for tier in strata_engine.QWEN4_NATIVE_TIERS:
+            model = Path(f"models/Qwen4-35B-A3B-{tier.title()}.strata")
+            self.assertEqual(strata_engine.qwen4_gguf_quant(model), "")
+            self.assertFalse(strata_engine.is_qwen4_gguf(model))
+            self.assertTrue(strata_engine.is_qwen4_native(model))
+            self.assertEqual(strata_engine.qwen4_build(model), tier)
+
+    def test_gguf_launch_args_tune_kv_conv_cache_and_display_reserve(self):
+        model = Path("models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+        gpus = [
+            {"index": 0, "vram_mb": 8192, "vram_free_mb": 8000},
+            {"index": 1, "vram_mb": 16311, "vram_free_mb": 15000},
+        ]
+        cfg = {
+            "server": {
+                "ctx_size": 262144,
+                "qwen4_drafting": "on",
+                "qwen4_effort": "high",
+                "qwen4_kv": "int8",
+                "qwen4_loop": "off",
+                "qwen4_multi_gpu": "auto",
+            }
+        }
+        args = strata_engine.launch_args(cfg, model, True, gpus, displays={1})
+        joined = " ".join(args)
+        self.assertEqual(args[args.index("--model") + 1], "ud-q4_k_xl")
+        self.assertEqual(args[args.index("--context") + 1], "262144")
+        self.assertEqual(args[args.index("--gpu-roles") + 1], "1=main,0=off")
+        self.assertIn("--set kv-resident=32768", joined)
+        self.assertIn("--set conversation-cache-mib=4096", joined)
+        self.assertIn("--set vram-reserve-mib=1280", joined)
+        self.assertIn("--set adapt-every=1", joined)
+        self.assertIn("--set adapt-swaps=80", joined)
+        self.assertIn("--set adapt-decay=0.97", joined)
+        self.assertIn("--set spec=4", joined)
+        self.assertIn("--set spec-min-p=0.5", joined)
+
+        cfg["server"]["qwen4_multi_gpu"] = "on"
+        cfg["server"]["qwen4_vram_reserve_mb"] = 1536
+        cfg["server"]["qwen4_drafting"] = "off"
+        args_2gpu = strata_engine.launch_args(cfg, model, True, gpus, displays={1})
+        joined_2gpu = " ".join(args_2gpu)
+        self.assertEqual(args_2gpu[args_2gpu.index("--gpu-roles") + 1], "1=main,0=helper")
+        self.assertIn("--set vram-reserve-mib=1536", joined_2gpu)
+        self.assertNotIn("--set spec=4", joined_2gpu)
+
+    def test_gguf_auto_selects_calibrated_expert_profile_when_present(self):
+        import tempfile as _tempfile
+        with _tempfile.TemporaryDirectory() as td:
+            model = Path(td) / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+            model.touch()
+            cfg = {"server": {"ctx_size": 262144, "qwen4_drafting": "on"}}
+            args_without = " ".join(strata_engine.launch_args(cfg, model, True, [], displays=set()))
+            self.assertNotIn("expert-profile-40x256-calibrated.bin", args_without)
+            cal = Path(td) / "expert-profile-40x256-calibrated.bin"
+            cal.write_bytes(b"STRP")
+            args_with = strata_engine.launch_args(cfg, model, True, [], displays=set())
+            self.assertIn(f"expert-profile={cal}", " ".join(args_with))
+
+    def test_native_launch_uses_vram_reserve_without_mib_suffix(self):
+        model = Path("models/Qwen4-35B-A3B-Balanced.strata")
+        gpus = [{"index": 1, "vram_mb": 16311, "vram_free_mb": 15000}]
+        cfg = {"server": {"qwen4_vram_reserve_mb": 768, "qwen4_ple": "q4", "qwen4_kv": "k8v4"}}
+        args = strata_engine.launch_args(cfg, model, True, gpus, displays={1})
+        joined = " ".join(args)
+        self.assertIn("--set vram-reserve=768", joined)
+        self.assertNotIn("vram-reserve-mib", joined)
+        self.assertEqual(args[args.index("--ple") + 1], "q4")
+        self.assertEqual(args[args.index("--kv") + 1], "k8v4")
+
+    def test_sync_run_defaults_maps_thinking_and_filters_sampling(self):
+        import json as _json
+        import tempfile as _tempfile
+        cfg = {
+            "server": {"enable_thinking": True, "reasoning_budget": 4096},
+            "sampling": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
+        }
+        with _tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(strata_engine, "HOME_DIR", Path(td)):
+                out = strata_engine.sync_run_defaults(cfg)
+                data = _json.loads(out.read_text(encoding="utf-8"))
+                self.assertEqual(data["reasoning_budget_tokens"], 4096)
+                self.assertEqual(data["anthropic_thinking"], "on_request")
+                self.assertEqual(data["sampling"], {"temperature": 0.7, "top_p": 0.8, "top_k": 20})
+
+                cfg["server"]["enable_thinking"] = False
+                out = strata_engine.sync_run_defaults(cfg)
+                data_off = _json.loads(out.read_text(encoding="utf-8"))
+                self.assertEqual(data_off["reasoning_budget_tokens"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

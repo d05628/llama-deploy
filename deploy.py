@@ -33,6 +33,7 @@ import hashlib
 import html
 import os
 import platform
+import smart_download
 import re
 import shutil
 import subprocess
@@ -515,18 +516,32 @@ class GPUDetector:
 #  下载工具
 # ============================================================
 
-class InvalidDownloadResponse(RuntimeError):
-    """下载地址返回了网页等非目标文件。"""
+InvalidDownloadResponse = smart_download.InvalidDownloadResponse
 
 
 class Downloader:
-    """文件下载器，支持进度显示和重试"""
+    """文件下载器，支持多段并发、断点续传、本地同指纹复用、镜像回退与校验。"""
     def __init__(self, config: dict, printer: Printer):
-        self.hf_mirror = config.get("download", {}).get("hf_mirror", "").rstrip("/")
-        self.gh_mirror = config.get("download", {}).get("github_mirror", "").rstrip("/")
-        self.timeout = config.get("download", {}).get("timeout", 300)
-        self.retries = config.get("download", {}).get("retries", 3)
+        dl_cfg = config.get("download", {}) or {}
+        self.hf_mirror = dl_cfg.get("hf_mirror", "").rstrip("/")
+        self.gh_mirror = dl_cfg.get("github_mirror", "").rstrip("/")
+        self.timeout = dl_cfg.get("timeout", 300)
+        self.retries = dl_cfg.get("retries", 3)
+        self.connections = int(dl_cfg.get("connections", 8) or 8)
+        self.segment_mb = int(dl_cfg.get("segment_mb", 32) or 32)
+        self.reuse_local = bool(dl_cfg.get("reuse_local", True))
+        self.verify_sha256 = bool(dl_cfg.get("verify_sha256", True))
         self.p = printer
+        self.blob_index = smart_download.LocalBlobIndex(MODELS_DIR)
+        self.multi = smart_download.MultiSegmentDownloader(
+            connections=self.connections,
+            segment_mb=self.segment_mb,
+            timeout=self.timeout,
+            retries=max(int(self.retries or 3), 6),
+            verify_sha256=self.verify_sha256,
+            reuse_local=self.reuse_local,
+            blob_index=self.blob_index,
+        )
 
     def _progress_hook(self, block_num, block_size, total_size):
         if total_size > 0:
@@ -580,145 +595,30 @@ class Downloader:
         total = 0 if m.group(3) == "*" else int(m.group(3))
         return int(m.group(1)), int(m.group(2)), total
 
-    def download_file(self, url: str, dest: Path, expected_size: int = 0) -> bool:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(dest.name + ".part")
-
-        if expected_size and tmp.exists() and tmp.stat().st_size > expected_size:
-            print(f"   ⚠️  发现异常大的临时文件，重新下载: {tmp.name}")
-            tmp.unlink(missing_ok=True)
-
-        if expected_size and self._size_ok(tmp, expected_size):
-            os.replace(tmp, dest)
-            self.p("download_ok")
-            return True
-
-        if expected_size and dest.exists() and not self._size_ok(dest, expected_size):
-            dest_size = dest.stat().st_size
-            if 0 < dest_size < expected_size:
-                if (not tmp.exists()) or dest_size > tmp.stat().st_size:
-                    missing_mb = (expected_size - dest_size) / (1024 * 1024)
-                    print(f"   🔄 发现未完成文件，改为断点续传: {dest.name}（缺少 {missing_mb:.1f}MB）")
-                    os.replace(dest, tmp)
-                else:
-                    print(f"   ⚠️  发现未完成文件但已有更大的临时文件，移除旧文件: {dest.name}")
-                    dest.unlink(missing_ok=True)
-            else:
-                bad = dest.with_name(dest.name + f".bad-{int(time.time())}")
-                print(f"   ⚠️  文件大小异常，已隔离为: {bad.name}")
-                os.replace(dest, bad)
-
-        max_attempts = self.retries
-        if expected_size >= 1024 ** 3:
-            # Large GGUF files often fail due to transient mirror/network drops.
-            # Keep retries conservative for small files, but be more patient here.
-            max_attempts = max(max_attempts, 10)
-
-        self._last_pct = -5
-        for attempt in range(1, max_attempts + 1):
-            try:
-                if attempt > 1:
-                    self.p("retry", attempt, max_attempts)
-                self.p("downloading", url.split("/")[-1])
-
-                resume_from = tmp.stat().st_size if tmp.exists() else 0
-                headers = {"User-Agent": "llama-deploy"}
-                if resume_from > 0:
-                    headers["Range"] = f"bytes={resume_from}-"
-                    print(f"   🔁 断点续传: 已有 {resume_from // (1024 * 1024)}MB")
-
-                req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    status = getattr(resp, "status", resp.getcode())
-                    resp_headers = resp.headers
-                    content_type = (resp_headers.get("Content-Type") or "").lower()
-                    if "text/html" in content_type or "application/xhtml+xml" in content_type:
-                        raise InvalidDownloadResponse(
-                            f"服务器返回了 HTML 页面而不是目标文件（{content_type.split(';', 1)[0]}）"
-                        )
-                    content_len = 0
-                    try:
-                        content_len = int(resp_headers.get("Content-Length") or 0)
-                    except Exception:
-                        content_len = 0
-
-                    mode = "wb"
-                    downloaded = 0
-                    total_size = expected_size or content_len
-
-                    if resume_from > 0 and status == 206:
-                        cr_start, _cr_end, cr_total = self._content_range_info(
-                            resp_headers.get("Content-Range", "")
-                        )
-                        if cr_start is not None and cr_start != resume_from:
-                            print("   ⚠️  服务器返回的续传位置不匹配，重新下载")
-                            tmp.unlink(missing_ok=True)
-                            raise RuntimeError("断点续传位置不匹配，已清理临时文件")
-                        else:
-                            mode = "ab"
-                            downloaded = resume_from
-                            total_size = expected_size or cr_total or (resume_from + content_len)
-                    elif resume_from > 0:
-                        print("   ⚠️  当前地址不支持断点续传，重新下载")
-                        tmp.unlink(missing_ok=True)
-                        resume_from = 0
-
-                    if resume_from == 0:
-                        mode = "wb"
-                        downloaded = 0
-                        total_size = expected_size or content_len
-
-                    self._print_progress(downloaded, total_size)
-                    with open(tmp, mode) as f:
-                        while True:
-                            chunk = resp.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            self._print_progress(downloaded, total_size)
-
-                header_size = 0
-                try:
-                    header_size = int(resp_headers.get("Content-Length") or 0)
-                except Exception:
-                    header_size = 0
-                needed = expected_size or total_size or header_size
-                if self._size_ok(tmp, needed):
-                    os.replace(tmp, dest)
-                    self.p("download_ok")
-                    return True
-                else:
-                    bad_size = tmp.stat().st_size if tmp.exists() else 0
-                    self.p("model_small", bad_size)
-                    if not expected_size or bad_size < 1024 * 1024:
-                        tmp.unlink(missing_ok=True)
-                    else:
-                        print(f"   🔁 保留未完成文件，稍后继续: {tmp.name} ({bad_size // (1024 * 1024)}MB)")
-            except InvalidDownloadResponse as e:
-                self.p("download_fail", str(e))
-                tmp.unlink(missing_ok=True)
-                break
-            except urllib.error.HTTPError as e:
-                if e.code == 416 and expected_size and self._size_ok(tmp, expected_size):
-                    os.replace(tmp, dest)
-                    self.p("download_ok")
-                    return True
-                if e.code == 416 and expected_size and tmp.exists() and tmp.stat().st_size > expected_size:
-                    print(f"   ⚠️  临时文件超过目标大小，重新下载: {tmp.name}")
-                    tmp.unlink(missing_ok=True)
-                    time.sleep(2)
-                    continue
-                self.p("download_fail", f"HTTP {e.code}: {e.reason}")
-                if e.code in (401, 403, 404):
-                    break
-                time.sleep(2)
-            except Exception as e:
-                self.p("download_fail", str(e))
-                if tmp.exists() and tmp.stat().st_size > 0:
-                    print(f"   🔁 已保留临时文件，下一次继续: {tmp.name} ({tmp.stat().st_size // (1024 * 1024)}MB)")
-                time.sleep(2)
-        return False
+    def download_file(
+        self, url: str, dest: Path, expected_size: int = 0, expected_sha256: str = ""
+    ) -> bool:
+        self.p("downloading", url.split("/")[-1])
+        try:
+            res = self.multi.download(
+                [url],
+                dest,
+                expected_size=expected_size,
+                expected_sha256=expected_sha256,
+            )
+            if res.get("ok"):
+                self.p("download_ok")
+                return True
+            if res.get("error"):
+                self.p("download_fail", res["error"])
+            return False
+        except InvalidDownloadResponse as e:
+            self.p("download_fail", str(e))
+            dest.with_name(dest.name + ".part").unlink(missing_ok=True)
+            return False
+        except Exception as e:
+            self.p("download_fail", str(e))
+            return False
 
     def hf_url(self, repo_id: str, filename: str) -> str:
         base = self.hf_mirror or "https://huggingface.co"
@@ -754,12 +654,36 @@ class Downloader:
         return self.github_urls(path_or_url)[0]
 
     def download_from_urls(
-        self, urls: list, dest: Path, expected_size: int = 0, validator=None
+        self, urls: list, dest: Path, expected_size: int = 0, validator=None, expected_sha256: str = ""
     ) -> bool:
-        """依次尝试候选地址，并在每次下载后执行内容校验。"""
-        for index, url in enumerate(dict.fromkeys(urls), 1):
+        """依次尝试候选地址，并支持并发多段断点续传与下载后校验。"""
+        unique_urls = list(dict.fromkeys([u for u in urls if u]))
+        if not unique_urls:
+            return False
+        if "download_file" not in self.__dict__ and validator is None:
+            self.p("downloading", unique_urls[0].split("/")[-1])
+            try:
+                res = self.multi.download(
+                    unique_urls,
+                    dest,
+                    expected_size=expected_size,
+                    expected_sha256=expected_sha256,
+                )
+                if res.get("ok"):
+                    self.p("download_ok")
+                    return True
+                if res.get("error"):
+                    self.p("download_fail", res["error"])
+            except InvalidDownloadResponse as e:
+                self.p("download_fail", str(e))
+                dest.with_name(dest.name + ".part").unlink(missing_ok=True)
+            except Exception as e:
+                self.p("download_fail", str(e))
+            return False
+
+        for index, url in enumerate(unique_urls, 1):
             if index > 1:
-                print("   🔄 镜像不可用，回退 GitHub 官方直链...")
+                print("   🔄 镜像不可用，回退直链...")
             if not self.download_file(url, dest, expected_size):
                 continue
             try:
@@ -1777,16 +1701,26 @@ class Deployer:
         """下载单个模型文件"""
         mc = self.config.get("model", {})
         expected_size = int(mc.get("model_size", 0) or 0)
-        # 先搜索是否已存在
+        expected_sha = str(mc.get("model_sha256", "") or "")
+        pure_name = Path(self.model_file).name
+        dest = MODELS_DIR / pure_name
+
+        # 先搜索是否已存在或同指纹可复用
         found = self._find_existing(self.model_file, expected_size)
         if found:
             size_mb = found.stat().st_size / (1024 * 1024)
             self.p("model_exists", found.name, size_mb)
             return
+        if self.dl.reuse_local:
+            reused, reason = self.dl.blob_index.find_reusable(
+                self.model_file, expected_size, expected_sha, exclude=dest
+            )
+            if reused is not None:
+                method = self.dl.blob_index.link_or_copy(reused, dest, sha256=expected_sha)
+                print(f"   ♻️  复用本地已有模型 ({method}/{reason}): {reused.name} → {dest.name}")
+                return
 
         # 不存在，下载到 models/ 根目录
-        pure_name = Path(self.model_file).name
-        dest = MODELS_DIR / pure_name
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         # HF 仓库中的文件路径可能包含子目录
@@ -1800,9 +1734,10 @@ class Deployer:
             urls_to_try.extend(self.dl.hf_urls(self.repo_id, pure_name))
         urls_to_try = list(dict.fromkeys(urls_to_try))
 
-        for url in urls_to_try:
-            if self.dl.download_file(url, dest, expected_size):
-                return
+        if self.dl.download_from_urls(
+            urls_to_try, dest, expected_size=expected_size, expected_sha256=expected_sha
+        ):
+            return
 
         raise RuntimeError(f"模型下载失败: {self.model_file}")
 
@@ -1810,6 +1745,7 @@ class Deployer:
         """下载分片模型"""
         mc = self.config.get("model", {})
         shard_sizes = mc.get("shard_file_sizes", {}) or {}
+        shard_hashes = mc.get("shard_file_hashes", {}) or {}
         shard_download_urls = mc.get("shard_download_urls", {}) or {}
         total = len(shard_files)
         downloaded = 0
@@ -1818,19 +1754,28 @@ class Deployer:
         for i, shard_name in enumerate(sorted(shard_files)):
             pure_name = Path(shard_name).name
             expected_size = int(shard_sizes.get(shard_name, shard_sizes.get(pure_name, 0)) or 0)
+            expected_sha = str(shard_hashes.get(shard_name, shard_hashes.get(pure_name, "")) or "")
+            dest = MODELS_DIR / pure_name
 
-            # 搜索是否已存在
+            # 搜索是否已存在或同指纹可复用
             found = self._find_existing(shard_name, expected_size)
             if found:
                 skipped += 1
                 continue
+            if self.dl.reuse_local:
+                reused, reason = self.dl.blob_index.find_reusable(
+                    shard_name, expected_size, expected_sha, exclude=dest
+                )
+                if reused is not None:
+                    method = self.dl.blob_index.link_or_copy(reused, dest, sha256=expected_sha)
+                    print(f"   ♻️  分片 {i+1}/{total} 复用本地同指纹文件 ({method}/{reason}): {reused.name} → {pure_name}")
+                    skipped += 1
+                    continue
 
             # 下载到 models/ 根目录
-            dest = MODELS_DIR / pure_name
             print(f"   ⬇️  分片 {i+1}/{total}: {pure_name}")
 
             # 先试带子目录路径，再试纯文件名
-            success = False
             urls_to_try = []
             direct_url = shard_download_urls.get(shard_name) or shard_download_urls.get(pure_name)
             if direct_url:
@@ -1841,12 +1786,9 @@ class Deployer:
                 urls_to_try.extend(self.dl.hf_urls(self.repo_id, pure_name))
             urls_to_try = list(dict.fromkeys(urls_to_try))
 
-            for url in urls_to_try:
-                if self.dl.download_file(url, dest, expected_size):
-                    success = True
-                    break
-
-            if success:
+            if self.dl.download_from_urls(
+                urls_to_try, dest, expected_size=expected_size, expected_sha256=expected_sha
+            ):
                 downloaded += 1
             else:
                 raise RuntimeError(f"分片下载失败: {pure_name}")
@@ -1899,6 +1841,7 @@ class Deployer:
             return
         mc = self.config.get("model", {})
         expected_size = int(mc.get("mmproj_size", 0) or 0)
+        expected_sha = str(mc.get("mmproj_sha256", "") or "")
 
         if self._find_mmproj_file():
             size_mb = self.mmproj_path.stat().st_size / (1024 * 1024)
@@ -1907,7 +1850,18 @@ class Deployer:
                 self.p("mmproj_exists", self.mmproj_file, size_mb)
                 return
 
-        # 先尝试直接下载（最快）
+        if self.dl.reuse_local:
+            reused, reason = self.dl.blob_index.find_reusable(
+                self.mmproj_file, expected_size, expected_sha, exclude=self.mmproj_path
+            )
+            if reused is not None:
+                self.mmproj_dir.mkdir(parents=True, exist_ok=True)
+                method = self.dl.blob_index.link_or_copy(reused, self.mmproj_path, sha256=expected_sha)
+                print(f"   ♻️  视觉模块复用本地文件 ({method}/{reason}): {reused.name} → {self.mmproj_file}")
+                self._persist_mmproj_pair()
+                return
+
+        # 先尝试直接下载（并发+断点+回退）
         print("   ⬇️  尝试直接下载视觉模块...")
         direct_urls = []
         if self.mmproj_download_url:
@@ -1918,18 +1872,19 @@ class Deployer:
             direct_urls.extend(self.dl.hf_urls(self.repo_id, self.mmproj_file))
         direct_urls = list(dict.fromkeys(direct_urls))
 
-        for url in direct_urls:
-            self.mmproj_dir.mkdir(parents=True, exist_ok=True)
-            if self.dl.download_file(url, self.mmproj_path, expected_size):
-                size = self.mmproj_path.stat().st_size
-                if size > 10000:
-                    size_mb = size / (1024 * 1024)
-                    self._persist_mmproj_pair()
-                    self.p("mmproj_exists", self.mmproj_file, size_mb)
-                    return
-                else:
-                    print(f"   ⚠️  文件太小（{size}字节），可能是 Xet 指针文件")
-                    self.mmproj_path.unlink(missing_ok=True)
+        self.mmproj_dir.mkdir(parents=True, exist_ok=True)
+        if direct_urls and self.dl.download_from_urls(
+            direct_urls, self.mmproj_path, expected_size=expected_size, expected_sha256=expected_sha
+        ):
+            size = self.mmproj_path.stat().st_size if self.mmproj_path.exists() else 0
+            if size > 10000:
+                size_mb = size / (1024 * 1024)
+                self._persist_mmproj_pair()
+                self.p("mmproj_exists", self.mmproj_file, size_mb)
+                return
+            else:
+                print(f"   ⚠️  文件太小（{size}字节），可能是 Xet 指针文件")
+                self.mmproj_path.unlink(missing_ok=True)
 
         if self.model_source != "huggingface":
             raise RuntimeError(

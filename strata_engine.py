@@ -127,28 +127,156 @@ def gpu_roles(gpus: list) -> str:
     return ",".join(roles)
 
 
+QWEN4_GGUF_QUANTS = (
+    "ud-iq3_xxs",
+    "ud-iq4_xs",
+    "ud-q4_k_xl",
+    "ud-q5_k_xl",
+    "ud-q6_k_xl",
+    "ud-q8_k_xl",
+)
+QWEN4_NATIVE_TIERS = ("compact", "balanced", "ultra")
 QWEN4_IQ4_SHARDS = frozenset(
     f"qwen4-35b-a3b-ud-iq4_xs-{shard:05d}-of-00002.gguf" for shard in (1, 2)
 )
+QWEN4_GGUF_PLE_SHARED = {
+    "ud-iq3_xxs": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "ud-iq4_xs": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "ud-q4_k_xl": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "ud-q5_k_xl": "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf",
+    "ud-q6_k_xl": "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+    "ud-q8_k_xl": "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+}
+QWEN4_DISPLAY_RESERVE_MIB = 1280
+QWEN4_DEFAULT_CONV_CACHE_MIB = 4096
+QWEN4_DEFAULT_MULTI_GPU = "off"
+
+
+def qwen4_gguf_quant(model: Path) -> str:
+    low = model.name.lower()
+    for quant in QWEN4_GGUF_QUANTS:
+        for shard in (1, 2):
+            if low == f"qwen4-35b-a3b-{quant}-{shard:05d}-of-00002.gguf":
+                return quant
+    return ""
 
 
 def is_qwen4_iq4(model: Path) -> bool:
     return model.name.lower() in QWEN4_IQ4_SHARDS
 
 
+def is_qwen4_gguf(model: Path) -> bool:
+    return bool(qwen4_gguf_quant(model))
+
+
+def is_qwen4_native(model: Path) -> bool:
+    low = model.name.lower()
+    return any(low == f"qwen4-35b-a3b-{tier}.strata" for tier in QWEN4_NATIVE_TIERS)
+
+
 def qwen4_build(model: Path) -> str:
-    if is_qwen4_iq4(model):
-        return "ud-iq4_xs"
-    for tier in ("compact", "balanced", "ultra"):
-        if model.name.lower() == f"qwen4-35b-a3b-{tier}.strata":
+    if quant := qwen4_gguf_quant(model):
+        return quant
+    low = model.name.lower()
+    for tier in QWEN4_NATIVE_TIERS:
+        if low == f"qwen4-35b-a3b-{tier}.strata":
             return tier
     return ""
+
+
+def qwen4_prepared(model: Path) -> bool:
+    """Whether the Qwen4 build already has its prepared tokenizer/pack artifacts under DATA_DIR."""
+    build = qwen4_build(model)
+    if not build:
+        return True
+    pack_dir = DATA_DIR / "packs" / f"qwen4-35b-a3b-{build}"
+    if not (pack_dir / "tokenizer" / "vocab.json").is_file():
+        return False
+    if is_qwen4_gguf(model):
+        return (pack_dir / "native_experts.txt").is_file()
+    return True
+
+
+def sync_run_defaults(cfg: dict, agent: bool = False) -> Path:
+    """Sync server thinking budget & sampling defaults from config.jsonc into Strata's run-defaults.json."""
+    sc = cfg.get("server") or {}
+    sp = cfg.get("sampling") or {}
+    defaults_path = HOME_DIR / "Roaming" / "Strata" / "run-defaults.json"
+    defaults_path.parent.mkdir(parents=True, exist_ok=True)
+    data = {}
+    try:
+        if defaults_path.is_file():
+            loaded = json.loads(defaults_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                data = loaded
+    except (OSError, ValueError):
+        data = {}
+
+    enable_thinking = bool(sc.get("enable_thinking", False))
+    try:
+        raw_budget = int(sc.get("reasoning_budget", 0) or 0)
+    except (TypeError, ValueError):
+        raw_budget = 0
+    if not enable_thinking or raw_budget <= 0:
+        budget = 0
+    elif agent and raw_budget < 4096:
+        budget = 8192
+    else:
+        budget = raw_budget
+    data["reasoning_budget_tokens"] = budget
+    data["fit_max_tokens"] = True
+    data["anthropic_thinking"] = "on_request"
+    data["undeclared_tool_calls"] = "call"
+
+    sampling = {}
+    if sp.get("temperature") is not None:
+        try:
+            temp = float(sp["temperature"])
+            if temp >= 0:
+                sampling["temperature"] = temp
+        except (TypeError, ValueError):
+            pass
+    if sp.get("top_p") is not None:
+        try:
+            top_p = float(sp["top_p"])
+            if 0 < top_p <= 1:
+                sampling["top_p"] = top_p
+        except (TypeError, ValueError):
+            pass
+    if sp.get("top_k") is not None:
+        try:
+            top_k = int(sp["top_k"])
+            if top_k >= 1:
+                sampling["top_k"] = min(top_k, 64)
+        except (TypeError, ValueError):
+            pass
+    if sampling:
+        data["sampling"] = sampling
+
+    defaults_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return defaults_path
+
+
+def _qwen4_gpu_roles(gpus: list, mode: str) -> str:
+    usable = [g for g in gpus if g.get("index") is not None]
+    if len(usable) < 2:
+        return ""
+    resolved = QWEN4_DEFAULT_MULTI_GPU if mode == "auto" else mode
+    if resolved == "on":
+        return gpu_roles(usable)
+    main = main_gpu(usable)
+    roles = [f"{main['index']}=main"]
+    for g in usable:
+        if g is not main:
+            roles.append(f"{g['index']}=off")
+    return ",".join(roles)
 
 
 def prepare_qwen4(cfg: dict) -> int:
     """Use the active terminal's own installer and verified download/preparation chain."""
     from run import MODELS_DIR, resolve_model
     mc = cfg.get("model", {})
+    sc = cfg.get("server") or {}
     name = Path(mc.get("model_file", ""))
     build = qwen4_build(name)
     if not build:
@@ -162,22 +290,37 @@ def prepare_qwen4(cfg: dict) -> int:
     env["STRATA_CONTROL_INSTALL"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     model = resolve_model(MODELS_DIR / name, mc)
-    draft = cfg.get("server", {}).get("qwen4_drafting", "auto")
+    gguf = is_qwen4_gguf(name)
+    draft = sc.get("qwen4_drafting", "auto")
     if draft == "mtp":
         draft = "on"
+    ple = str(sc.get("qwen4_ple") or "q4").strip().lower()
+    ple = "q8" if ple == "q8" else "q4"
+    loop_mode = str(sc.get("qwen4_loop") or "off").strip().lower()
     options = ["--models-dir", MODELS_DIR, "--data-dir", DATA_DIR, "--no-start", "--yes",
-               "--family", "qwen4-35b-a3b", "--model", build.upper() if is_qwen4_iq4(name) else build.title(), "--mtp", draft,
+               "--family", "qwen4-35b-a3b", "--model", build.upper() if gguf else build.title(), "--mtp", draft,
                "--vision", "yes"]
-    if not is_qwen4_iq4(name):
-        options.extend(["--ple", "q4"])
+    if not gguf:
+        options.extend(["--ple", ple])
+    if loop_mode in ("on", "true", "1"):
+        options.extend(["--loop", "on"])
     supplied = False
     if model:
         parent = model.parent
-        required = ["mmproj-BF16.gguf", "mtp-rt/dense.bin"] if is_qwen4_iq4(model) else [
-            "Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-Vision.strata", "Qwen4-35B-A3B-MTP.strata",
-            "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json",
-            "tokenizer/chat_template.jinja", "tokenizer/generation_config.json"]
-        supplied = all((parent / asset).is_file() for asset in required)
+        ple_file = "Qwen4-35B-A3B-PLE-Q8_0.gguf" if ple == "q8" else "Qwen4-35B-A3B-PLE-Q4.gguf"
+        if gguf:
+            shared_ple = QWEN4_GGUF_PLE_SHARED.get(build, "")
+            has_ple = (parent / shared_ple).is_file() or (
+                shared_ple == "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+                and any(p.is_file() for p in parent.glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf")
+                        if any(q in p.name.lower() for q in ("iq3_xxs", "iq4_xs", "q4_k_xl")))
+            )
+            supplied = has_ple and all((parent / asset).is_file() for asset in ("mmproj-BF16.gguf", "mtp-rt/dense.bin"))
+        else:
+            required = [ple_file, "Qwen4-35B-A3B-Vision.strata", "Qwen4-35B-A3B-MTP.strata",
+                        "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json",
+                        "tokenizer/chat_template.jinja", "tokenizer/generation_config.json"]
+            supplied = all((parent / asset).is_file() for asset in required)
     if supplied:
         options.extend(["--gguf-dir", model.parent])
     elif model:
@@ -185,44 +328,102 @@ def prepare_qwen4(cfg: dict) -> int:
         # on the same volume via hard links, including the shared GGUF PLE shard.
         folder = MODELS_DIR / "qwen4-35b-a3b"
         folder.mkdir(exist_ok=True)
-        companions = [model, *(model.with_name(n) for n in ("Qwen4-35B-A3B-PLE-Q4.gguf",
-                      "Qwen4-35B-A3B-Vision.strata", "Qwen4-35B-A3B-MTP.strata", "mmproj-BF16.gguf"))]
+        ple_file = "Qwen4-35B-A3B-PLE-Q8_0.gguf" if ple == "q8" else "Qwen4-35B-A3B-PLE-Q4.gguf"
+        companions = [model, *(model.with_name(n) for n in (ple_file,
+                      "Qwen4-35B-A3B-Vision.strata", "Qwen4-35B-A3B-MTP.strata",
+                      "Qwen4-35B-A3B-Loop.safetensors", "mmproj-BF16.gguf"))]
         shard2 = model.with_name(model.name.replace("00001-of-", "00002-of-"))
-        if is_qwen4_iq4(model):
+        if gguf:
             companions.append(shard2)
         for path in companions:
             dest = folder / path.name
             if path.is_file() and not dest.exists():
                 dest.hardlink_to(path)
-        if is_qwen4_iq4(model) and shard2.is_file():
-            shared = folder / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
-            if not shared.exists():
-                shared.hardlink_to(shard2)
+        if gguf and build in ("ud-iq3_xxs", "ud-iq4_xs", "ud-q4_k_xl"):
+            shared_name = QWEN4_GGUF_PLE_SHARED[build]
+            src_ple = shard2 if shard2.is_file() else next(
+                (p for p in model.parent.glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf")
+                 if p.is_file() and any(q in p.name.lower() for q in ("iq3_xxs", "iq4_xs", "q4_k_xl"))),
+                None,
+            )
+            if src_ple is not None:
+                shared = folder / shared_name
+                if not shared.exists():
+                    shared.hardlink_to(src_ple)
     return subprocess.call([str(active / "python/python.exe"), str(active / "setup.py"),
                             *map(str, options)], env=env, cwd=active)
 
 
-def launch_args(cfg: dict, model: Path, vision: bool, gpus: list, displays: set = None) -> list:
+def launch_args(cfg: dict, model: Path, vision: bool, gpus: list, displays: set = None, agent: bool = False) -> list:
     sc = cfg.get("server") or {}
     build = qwen4_build(model)
+    gguf = is_qwen4_gguf(model)
     default_context = 131072 if build else DEFAULT_CONTEXT
     try:
         context = int(sc.get("ctx_size") or 0) or default_context
     except (TypeError, ValueError):
         context = default_context
     # Strata's CPU image encoder crashes on a Ryzen 5600 (0xC0000005); the GPU one starts in ~3 s.
-    vision_mode = ("cpu" if build == "ud-iq4_xs" else "gpu") if vision else "off"
+    vision_mode = ("cpu" if gguf else "gpu") if vision else "off"
     # The Qwen4 setup reads both GGUF shards from the supplied folder.
-    args = ["launch", "--model-path", model.parent if build == "ud-iq4_xs" else model,
+    args = ["launch", "--model-path", model.parent if gguf else model,
             "--data-dir", DATA_DIR, "--context", context,
             "--vision", vision_mode, "--tune", "skip", "--access", "local",
             "--port", int(sc.get("port") or 8080), "--no-tui", "--yes"]
     if build:
-        draft = sc.get("qwen4_drafting", "auto")
-        if build != "ud-iq4_xs":
-            args += ["--ple", "q4"]
-        return command(*args, "--family", "qwen4-35b-a3b", "--model", build,
-                       "--drafting", "mtp" if draft == "on" else draft)
+        draft = str(sc.get("qwen4_drafting") or "auto").strip().lower()
+        args += ["--family", "qwen4-35b-a3b", "--model", build,
+                 "--drafting", "mtp" if draft == "on" else draft]
+        if not gguf:
+            ple = str(sc.get("qwen4_ple") or "q4").strip().lower()
+            args += ["--ple", "q8" if ple == "q8" else "q4"]
+        kv = str(sc.get("qwen4_kv") or "auto").strip().lower()
+        if kv == "auto":
+            kv = "q4_0" if context > 262144 else "int8"
+        if kv in ("int8", "q4_0", "k8v4", "fp16", "fp8"):
+            args += ["--kv", kv]
+        effort = str(sc.get("qwen4_effort") or "auto").strip().lower()
+        if effort == "auto":
+            effort = "high" if sc.get("enable_thinking") else "off"
+        if effort in ("off", "low", "high", "xhigh"):
+            args += ["--effort", effort]
+        loop_mode = str(sc.get("qwen4_loop") or "").strip().lower()
+        if loop_mode in ("on", "true", "1"):
+            args += ["--loop", "on"]
+        elif loop_mode in ("off", "false", "0"):
+            args += ["--loop", "off"]
+        raw_reserve = sc.get("qwen4_vram_reserve_mb")
+        try:
+            custom_reserve = int(raw_reserve) if raw_reserve is not None else None
+        except (TypeError, ValueError):
+            custom_reserve = None
+        if not gguf and custom_reserve is not None and custom_reserve >= 0:
+            args += ["--set", f"vram-reserve={custom_reserve}"]
+        if gguf:
+            args += ["--set", f"kv-resident={32768 if context >= 65536 else 'off'}"]
+            raw_conv = sc.get("qwen4_conv_cache_mib")
+            try:
+                conv_mib = QWEN4_DEFAULT_CONV_CACHE_MIB if raw_conv is None else int(raw_conv)
+            except (TypeError, ValueError):
+                conv_mib = QWEN4_DEFAULT_CONV_CACHE_MIB
+            if conv_mib >= 0:
+                args += ["--set", f"conversation-cache-mib={conv_mib}"]
+            cal_profile = model.parent / "expert-profile-40x256-calibrated.bin"
+            if cal_profile.is_file():
+                args += ["--set", f"expert-profile={cal_profile}"]
+            # Verified via 256K A/B benchmarks on RTX 5060 Ti: faster adaptive swaps + spec=4 raise hit rate and tok/s.
+            args += ["--set", "adapt-every=1", "--set", "adapt-swaps=80", "--set", "adapt-decay=0.97"]
+            if draft in ("on", "mtp"):
+                args += ["--set", "spec=4", "--set", "spec-min-p=0.5"]
+            multi_mode = str(sc.get("qwen4_multi_gpu") or "auto").strip().lower()
+            if roles := _qwen4_gpu_roles(gpus, multi_mode):
+                args += ["--gpu-roles", roles]
+            main = main_gpu(gpus)
+            if custom_reserve is not None and custom_reserve >= 0:
+                args += ["--set", f"vram-reserve-mib={custom_reserve}"]
+            elif main is not None and main["index"] in (display_gpus() if displays is None else displays):
+                args += ["--set", f"vram-reserve-mib={QWEN4_DISPLAY_RESERVE_MIB}"]
+        return command(*args)
     roles = gpu_roles(gpus)
     if roles:
         args += ["--gpu-roles", roles]

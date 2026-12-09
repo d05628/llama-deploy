@@ -1915,18 +1915,18 @@ def cmd_strata_background(cfg: dict, model: Path, vision=False, agent=False) -> 
         print(f"Strata 安装失败: {e}")
         return 1
     qwen4 = strata_engine.qwen4_build(model)
-    if qwen4 and qwen4 != "ud-iq4_xs":
-        vocabulary = strata_engine.DATA_DIR / "packs" / f"qwen4-35b-a3b-{qwen4}" / "tokenizer/vocab.json"
-        if not vocabulary.is_file():
-            print("正在准备 Qwen4 原生包的分词器和配套文件")
-            if strata_engine.prepare_qwen4(cfg) or not vocabulary.is_file():
-                print("分词器准备失败，请查看部署日志")
-                return 1
+    if qwen4 and not strata_engine.qwen4_prepared(model):
+        print("正在准备 Qwen4 模型的分词器和配套文件")
+        if strata_engine.prepare_qwen4(cfg) or not strata_engine.qwen4_prepared(model):
+            print("Qwen4 配套文件准备失败，请查看部署日志")
+            return 1
     managed = MODELS_DIR / "qwen4-35b-a3b" / model.name
     if qwen4 and managed.is_file():
         model = managed
-    gpu = {} if qwen4 else accel((cfg.get("gpu") or {}).get("backend", "auto"))
-    args = strata_engine.launch_args(cfg, model, vision, gpu.get("gpus", []))
+    if qwen4:
+        strata_engine.sync_run_defaults(cfg, agent=agent)
+    gpu = accel((cfg.get("gpu") or {}).get("backend", "auto"))
+    args = strata_engine.launch_args(cfg, model, vision, gpu.get("gpus", []), agent=agent)
     port = _safe_int((cfg.get("server") or {}).get("port"), 8080)
     print(f"   引擎: Strata ({strata_engine.CONTROL_DIR})")
     print(f"   模型: {model}")

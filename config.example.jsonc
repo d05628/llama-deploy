@@ -19,13 +19,22 @@
     // 可选；留空时使用 GitHub 官方直链，镜像失败也会自动回退直链。
     "github_mirror": "",
     "timeout": 300,
-    "retries": 3
+    "retries": 3,
+    "connections": 8,
+    "segment_mb": 32,
+    "reuse_local": true,
+    "verify_sha256": true
   },
   "server": {
     "host": "0.0.0.0",
     "port": 8080,
-    "engine": "llama.cpp",   // Strata 支持 Flash-Next、Qwen4 UD-IQ4_XS 和原生 QAT 档位
+    "engine": "llama.cpp",   // Strata 支持 Flash-Next、Qwen4 原生 QAT 和 Unsloth GGUF 档位
     "qwen4_drafting": "auto",
+    "qwen4_effort": "auto",  // auto(跟随 enable_thinking) / off / low / high / xhigh
+    "qwen4_kv": "auto",      // auto / int8 / q4_0 / k8v4 / fp16 / fp8
+    "qwen4_ple": "q4",       // q4 / q8（仅原生 .strata 档位）
+    "qwen4_loop": "off",     // off / on（2 步循环深度思考，提质降速）
+    "qwen4_multi_gpu": "auto",
     "threads": 0,
     "ctx_size": 0,
     "enable_thinking": false,

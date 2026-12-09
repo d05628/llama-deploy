@@ -527,3 +527,91 @@ IQ4_XS 不开 MTP 的 27 t/s 已达有效带宽约 343 GB/s（规格的 77%）�
 一次长时间 agent 运行中出现过显卡驱动超时重置（事件 4101）导致 llama-server 崩溃，
 随后用户确认机器存在散热问题并修复。修复后按相同路径（3.4 万 token 提示词反复重算）
 连续 6 轮未复现，GPU 满载 180W、77–80°C、无降频。
+
+---
+
+## 13. Strata 引擎运行 Qwen4-35B-A3B 调优与基准实测（2026-12-08）
+
+测试环境：RTX 5060 Ti 16 GB（主卡，带显示器，PCIe 4.0 x8 ~14.1 GB/s H2D）+ RTX 3060 Ti 8 GB（无头副卡，PCIe 3.0 x4 ~2.9 GB/s H2D）+ Ryzen 5 5600 (AVX2) + 64 GB DDR4-2133（`I:\pagefile.sys` 4096 MB，Windows 提交上限 `67.9 GiB`）。
+
+### 13.1 双引擎架构与量化档位差异
+
+Strata 套件内部包含两个独立推理引擎，决定了 `.strata` 原生格式与 Unsloth GGUF 格式的本质性能差异：
+
+- **`strata-q4-lite.exe`（`.strata` 原生包：`Compact` / `Balanced` / `Ultra`）**：仅支持单卡，无 AVX2 CPU 专家 worker 池，且多轮长对话缺少对话前缀 KV 缓存复用。
+  - **`Qwen4-35B-A3B-Compact.strata`（`10.7 GiB` / `11.49 GB`，专家 `8.0 GiB`）**：检查全部 10,240 个专家发现 `gate_up` 为 `S1.5: 6560 (64.1%) / S2_E8P: 2576 (25.2%) / S3_K: 784 / S4_K: 320`，`down` 为 `S1.5: 6560 / S2_E8P: 2576 / S4_K: 1104`——近 90% 专家压至 1.5–2 bit，量化损失显著大于 `UD-IQ4_XS`；且即便 100% 专家装入显存，其解码与长提示词速度仍落后于 `UD-IQ4_XS`。
+  - **`Qwen4-35B-A3B-Balanced.strata`（`21.08 GiB`，专家 `18.20 GiB`）**：精度更高（`gate_up` 为 `S3_K..S6_K`，`down` 达 `S4_K..S8_K`），但在 16 GB 显存下仅 `57.1%` 专家（`10788 / 18640 MiB`）能驻留显卡，推理中持续通过 PCIe 与 Pinned RAM 换页（单次基准测试发生 9,600 次 swap），导致速度被 PCIe 带宽锁死在 ~13.5 tok/s，**无法通过调参追上 `UD-IQ4_XS`**。
+- **`strata.exe`（Unsloth GGUF：`UD-IQ3_XXS` / `UD-IQ4_XS` / `UD-Q4_K_XL` / `UD-Q5_K_XL` / `UD-Q6_K_XL` / `UD-Q8_K_XL`）**：支持 Blackwell CUDA 优化、5 线程 AVX2 CPU 专家池、自适应显存专家缓存（91%–96% 命中率）、MTP + Suffix 投机解码（高接受率）、`int8` KV 流式缓存、对话前缀 KV 缓存（Turn-2 复用率 >99.8%）及多卡角色控制。
+  - **`UD-IQ4_XS`（`20.52 GB`，KL `0.0207`，Top-1 `0.9705`）**：16 GB 主卡甜点档，兼顾速度、上下文与精度。
+  - **`UD-Q4_K_XL`（`24.72 GB`，KL `0.0153`，Top-1 `0.9769`）**：兼具 `Balanced` 同级低量化误差与 `strata.exe` 全部加速特性（若后续需要更高精度且磁盘有 25+ GB 空间，可直接选用此档位）。
+
+### 13.2 六组配置基准实测对比（Warmup + 3 次取中位数）
+
+| 配置方案 | 引擎 | 上下文 | 显存占用 (MiB) | 短生成中位速度 (tok/s) | 端到端中位速度 (tok/s) | 10,878 tok Prefill | 11K 首轮 / 次轮耗时 (s) | KV 溢出 / Commit 告警 |
+|---|---|---|---|---|---|---|---|---|
+| **`UD-IQ4_XS_1GPU_128K`** | `strata.exe` | 128K | 14639 | **155.9** | **168.90** | 3529.1 tok/s | **4.683 / 1.811** | 0 / 0 |
+| **`UD-IQ4_XS_1GPU_256K`**（默认） | `strata.exe` | **256K** | 14639 | **153.1** | 150.27 | **3544.4 tok/s** | 4.788 / 1.916 | 0 / 0 |
+| `UD-IQ4_XS_2GPU_128K`（1=main,0=helper） | `strata.exe` | 128K | 14629 + 5579 | 113.05 | 116.18 | 2495.4 tok/s | 6.678 / 2.148 | 0 / 1 |
+| `UD-IQ4_XS_1GPU_128K_Loop` | `strata.exe` | 128K | 14639 | 68.2 | 70.54 | 2341.2 tok/s | 7.752 / 3.290 | 0 / 0 |
+| `Compact_128K_MTP` | `strata-q4-lite` | 128K | 14025 | 109.7 | 104.52 | 见首轮耗时 | 13.891 / 13.706 | 0 / 0 |
+| `Balanced_128K_Tuned` | `strata-q4-lite` | 128K | 15751 | 13.5 | 12.86 | 见首轮耗时 | 92.789 / 174.750 | 0 / 0 |
+
+### 13.3 代码与参数固化的核心优化项
+
+1. **修复隐性默认参数瓶颈**：将 `kv-resident` 从 Strata 过小的 `4096` 提升至 `32768`（消除 KV 频繁从 RAM 溢出与长文 MTP CUDA launch 异常）；将 `conversation-cache-mib` 固定为 `4096`（避免 ~13 GB 默认值触发 Windows `67.9 GiB` 提交上限告警）；亮屏主卡使用 `--set vram-reserve-mib=1280`（`.strata` 原生引擎使用 `--set vram-reserve=...` 避免参数名不兼容）。
+2. **默认单卡最优拓扑**：RTX 3060 Ti 处于 PCIe 3.0 x4 槽位（2.9 GB/s），强行双卡会让激活/KV 跨卡通信拖累解码速度 27.5%（155.9 -> 113.05 tok/s）且增加系统提交内存压力，因此 `QWEN4_DEFAULT_MULTI_GPU = "off"` 并保留手动切换开关。
+3. **256K 上下文零额外显存开销**：在 `kv=int8`、`kv-resident=32768`、`conversation-cache-mib=4096` 下，`262144`（256K）与 128K 占用完全一致（`14639 MiB`），速度几乎持平（153.1 tok/s 解码 / 3544.4 tok/s 预填充），`config.jsonc` 默认开启 `ctx_size: 262144`。
+4. **同步思考预算与采样参数**：启动自动将 `reasoning_budget`（4096）、`enable_thinking` 与过滤后的 `sampling`（`temperature` / `top_p` / `top_k`，剔除 Strata 不支持的 `presence_penalty`）写入 Strata `run-defaults.json`。
+
+### 13.4 二轮 A/B 峰值调优：校准 STRP 专家热点表 + 自适应置换 + `spec=4`
+
+从 `Balanced.strata` 的 `sq.expert_profile_strp` 提取 10,240 个专家真实路由分布生成 [expert-profile-40x256-calibrated.bin](file:///I:/llama-deploy/models/expert-profile-40x256-calibrated.bin)（Top-5,355 专家累计概率从均匀占位表的 `51.98%` 升至 `84.05%`），在 `UD-IQ4_XS` 256K + `strata.exe 0.1.77` 下完成四组 A/B 对照实测：
+
+| 实验组 | 专家预填策略 | `vram-reserve-mib` | 槽位数 | 首请求冷命中 | 平均专家命中 | 草稿接受率 | 短解码中位 (tok/s) | E2E 中位 (tok/s) | 11K 解码 (tok/s) | VRAM 告警 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Baseline_256K` | 均匀 `expert-profile` | 1280 | 5216 | 79.2% | 91.02% | 72.5% | 145.1 | 147.5 | 121.0 | **0** |
+| `CalibratedSTRP_1024` | 校准 `STRP` | 1024 | 5426 | **95.6%** | 93.63% | 77.7% | 147.45 | 159.63 | 118.9 | 1 |
+| `CalibratedSTRP_KvGrow` | 校准 `STRP` + `KV_GROW=1` | 1024 | 5439 | 95.0% | 93.55% | **81.6%** | 149.5 | 147.0 | 131.0 | 2 |
+| **`CalibratedSTRP_Adaptive_Spec4`** | 校准 `STRP` + `adapt-every=1/swaps=80/decay=0.97` + `spec=4/min-p=0.5` | 1024 | 5373 | 94.4% | **93.76%** | 79.8% | **155.75** | **165.21** | **132.8** | 0 |
+
+结论与固化策略：
+- **采用**：[strata_engine.py](file:///i:/llama-deploy/strata_engine.py) 自动检测同目录 `expert-profile-40x256-calibrated.bin` 并追加 `--set expert-profile=...`（同时惠及未来切换 `UD-Q4_K_XL`），并注入 `--set adapt-every=1 --set adapt-swaps=80 --set adapt-decay=0.97` 与（MTP 开启时）`--set spec=4 --set spec-min-p=0.5`。冷启动命中率由 **79.2% -> 94.4%–95.6%**，稳态解码由 **145.1 -> 155.75 tok/s**，E2E 由 **147.5 -> 165.21 tok/s**。
+- **保留桌面安全冗余**：`vram-reserve-mib=1024` 在多轮运行中会留出仅 734–841 MiB 触发 1–2 次桌面显存告警，因此保持 `QWEN4_DISPLAY_RESERVE_MIB = 1280` 与 `kv-resident=32768`。
+
+### 13.5 `Qwen4-35B-A3B-UD-Q4_K_M`（`llama.cpp` 双卡 / 单卡 MoE 缓存）vs `UD-IQ4_XS`（Strata）实测与智能下载升级
+
+在完成智能下载引擎升级（[smart_download.py](file:///i:/llama-deploy/smart_download.py)）后，复用已有 `UD-IQ4_XS` 分片 2（硬链接 `11,520,258,240` B `IQ4_NL`，0 流量下载）并多段下载 `UD-Q4_K_M` 分片 1（`22.04 GiB`），在 `llama-server.exe`（`1.1.1-dev build 13023`, `CUDA0 = RTX 3060 Ti 8191 MiB`, `CUDA1 = RTX 5060 Ti 16310 MiB`）上完成 3 组实测，并与 Strata `UD-IQ4_XS` 256K 对比：
+
+| 方案与配置 | 上下文 | 显存分配 (`3060 Ti` + `5060 Ti`) | 短代码生成 (tok/s) | 中文长聊 `"暴力熊"` (tok/s) | 11K Turn-1 预填充 (tok/s) | 11K Turn-2 续聊 (tok/s) | 推理/数学 (tok/s) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| `Q4KM_2GPU_MaxVRAM_64K` (`--n-cpu-moe 16`) | 64K | `1869 + 15867 MiB` | 36.0 (E2E 34.79) | 35.05 (`39.87 s`) | 344.65 (`37.05 s`) | 35.15 (`6.14 s`) | 39.77 (`13.54 s`) |
+| `Q4KM_2GPU_128K` (`--n-cpu-moe 18`) | 128K | `2765 + 15877 MiB` | 30.65 (E2E 30.09) | 29.91 (`53.84 s`) | 302.21 (`42.75 s`) | 25.57 (`8.36 s`) | 28.5 (`19.68 s`) |
+| `Q4KM_1GPU_MoECache_64K` (`--device CUDA1 --cpu-moe --moe-cache-mib 9216`) | 64K | `131 + 14198 MiB` | 60.43 (E2E 59.74) | 63.64 (`25.65 s`) | 641.16 (`21.33 s`) | 58.88 (`3.79 s`) | 59.1 (`9.72 s`) |
+| **`Strata_UD-IQ4_XS_1GPU_256K`**（校准 STRP + 自适应置换 + `spec=4`） | **256K** | `0 + 14639 MiB` | **155.75** (E2E **165.21**) | **124.2** (`12.39 s`) | **3448.6–3544.4** (`4.79–4.90 s`) | **132.8** (`1.92–1.96 s`) | — |
+
+关键结论：
+1. **双卡反而不如单卡 `moe-cache`（`30–36` vs `60–64 tok/s`）**：`UD-Q4_K_M` 分片 1 达 `22.04 GiB`，双卡强行塞入 `--n-cpu-moe 2/4/8/12` 均在加载阶段 OOM；退到 `--n-cpu-moe 16` 虽可运行，但一方面层 `0..15` 专家全部强制在 CPU 运行，另一方面激活/KV 跨越 RTX 3060 Ti 的 PCIe 3.0 x4 槽位通信，反而比单卡 RTX 5060 Ti + `--moe-cache-mib 9216` 慢约 1.7 倍。
+2. **`llama.cpp` 忽略 `Qwen4` 的 MTP 头**：日志实证 `llama-server.exe` 打印 `W model has unused tensor blk.40.nextn.eh_proj.weight ... -- ignoring`，无法利用 `nextn` 多 token 投机解码，且缺失 Strata 的热专家校准与异步显存置换，短生成比 Strata `UD-IQ4_XS` 慢约 2.6 倍、11K 预填充慢约 5.4 倍。
+3. **4.5-bpw 质量差异确有感知**：在相同问题 `"暴力熊神话破灭了吗"` 下，`UD-Q4_K_M` 在 128K/单卡测试组直接识别出潮流玩具 `Medicom Toy BE@RBRICK（积木熊）`，而 `UD-IQ4_XS` 选择先反问背景；同时明确此前 §7.2 的 `0.6%` 困惑度差来自 2B 代理模型测试。若同时追求 `4.5-bpw` 质量与 Strata 引擎速度，`UD-Q4_K_XL`（Strata 原生支持，`KL 0.0153`、`Top-1 0.9769`，且可复用现有 `10.73 GiB` 分片 2）优于在 `llama.cpp` 上运行 `UD-Q4_K_M`。
+4. **智能下载系统上线**：新增 [smart_download.py](file:///i:/llama-deploy/smart_download.py) 并接入 [deploy.py](file:///i:/llama-deploy/deploy.py) 与 [manager.py](file:///i:/llama-deploy/manager.py)，支持本地 SHA-256 与同仓库多精度共用分片硬链接复用（`LocalBlobIndex`）、HTTP `Range` 多段并发与 `.segs.json` 持久化断点续传（`MultiSegmentDownloader`）及按硬件与缺失组件推荐下载（`DownloadAdvisor`）。
+
+### 13.6 `Qwen4-35B-A3B` Strata `0.1.77` 三精度同台实测：`UD-IQ4_XS` vs `UD-Q4_K_M` vs `UD-Q4_K_XL`（256K）
+
+为核实 `UD-Q4_K_M` 在 Strata 上能否开启全优化运行、以及 `UD-Q4_K_XL` 是否为当前硬件质量与速度的最佳平衡点，将三者置于相同硬件与 Strata `0.1.77` 256K 参数（RTX 5060 Ti 16 GB 单卡、`vram-reserve-mib=1280`、`kv=int8`、`kv-resident=32768`、`conversation-cache-mib=4096`、校准 `STRP`、`adapt-every=1/swaps=80/decay=0.97`、`mtp-rt`、`spec=3`、`reasoning_budget=4096`）下完成同等提示词实测：
+
+1. **为什么之前未在 Strata 上测 `UD-Q4_K_M`**：Strata 控制层 `qwen4_family.py` 的 `GGUF_BUILDS` 白名单仅列出 6 档 `XL/XS/XXS`（`UD-IQ3_XXS`/`UD-IQ4_XS`/`UD-Q4_K_XL` 等），直接以 `ud-q4_k_m` 命名启动会被 `serve/qwen4_kind.py` 当作非 GGUF 档位而跳过 `--mtp`（无 MTP 投机 `--spec 2` 仍可跑出 **`98.3 tok/s`** 解码与 `3137.2 tok/s` 11K 预填充）。通过 `qwen4_split_gguf.py` + `iq_pack.py --compat-bf16` 切分打包并赋予 GGUF 识别别名开启 `--mtp` 后，可在 Strata 上全功能运行。
+2. **三精度张量构成与官方探针**：
+   - `UD-IQ4_XS`（分片 1 `19.11 GiB`）：40 层专家 `gate/up` 全为 `IQ4_XS`、`down` 为 `Q4_K`；官方 `KL 0.0207`、`Top-1 0.9705`。
+   - `UD-Q4_K_M`（分片 1 `22.04 GiB`）：专家 `gate/up` 为 `8` 层 `IQ4_XS` + `24` 层 `Q4_K` + `9` 层 `Q5_K`（含 `blk.40`），`down` 为 `33` 层 `Q5_K` + `8` 层 `Q6_K`。
+   - `UD-Q4_K_XL`（分片 1 `23.02 GiB`）：专家 **0 层 `IQ4_XS`**，`gate/up` 为 `24` 层 `Q4_K` + `17` 层 `Q5_K`，`down` 为 `17` 层 `Q5_K` + `24` 层 `Q6_K`；官方 `KL 0.0153`、`Top-1 0.9769`；Strata 启动实测 **`40 of 40 layers` 全部命中 K-quant 融合算子**（`UD-Q4_K_M` 为 `32/40`）。
+3. **同条件实测数据对比（256K 上下文、`0` 溢出 / `0` 告警）**：
+
+| 量化版本与配置 | 驻留槽位 / 显存占用 | 稳态命中率 | 短代码解码 (E2E) | `"暴力熊"` 长聊 (耗时) | 11K Turn-1 预填充 / 解码 | 11K Turn-2 续聊 (耗时) | 数学推理 (`has_30`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `UD-Q4_K_M`（`llama.cpp` 单卡 `--moe-cache-mib 9216`, 64K） | 仅热缓存 (`14198 MiB`) | — | `60.43` (`59.74`) | `63.64 tok/s` (`25.65 s`) | `641.16` / `50.7 tok/s` | `58.88 tok/s` (`3.79 s`) | `59.1 tok/s` (`true`) |
+| `UD-Q4_K_M`（Strata `0.1.77` 无 MTP `--spec 2`） | `4,836` (`14406 MiB`) | `92.29%` | `98.3` (`92.53`) | `86.68 E2E` (`18.46 s`) | `3137.2` tok/s pp (`6.01 s`) | `79.55 E2E` (`2.51 s`) | `86.0 tok/s` (`true`) |
+| `UD-Q4_K_M`（Strata `0.1.77` 开 MTP `--spec 3`） | `4,334` (`14420 MiB`) | `90.60%` | `128.02` (`129.64`) | `108.77 tok/s` (`14.83 s`, 识别积木熊) | `2930.3` / `115.1 tok/s` (`5.59 s`) | `108.92 tok/s` (`2.05 s`) | `134.87 tok/s` (`true`) |
+| **`UD-Q4_K_XL`**（Strata `0.1.77` 开 MTP `--spec 3`, **设为默认**） | `4,263` (`14659 MiB`) | `89.97%` (长聊 `93.4–94.2%`) | **`136.59`** (`133.36`) | **`112.65 tok/s`** (`9.47 s`, 识别积木熊) | `2956.7` / `119.39 tok/s` (`5.57 s`) | `114.25 tok/s` (`2.06 s`) | **`134.59 tok/s`** (`true`) |
+| `UD-IQ4_XS`（Strata `0.1.77` 开 MTP, 极速备选） | `5,355–5,373` (`14639 MiB`) | **`93.76%`** | **`155.75`** (`165.21`) | `124.2 tok/s` (`12.39 s`) | `3448.6–3544.4` tok/s (`4.79 s`) | `132.8 tok/s` (`1.92 s`) | — |
+
+最终定案：**`UD-Q4_K_XL` + Strata `0.1.77`（256K）设为主力默认配置**：体积略大却通过 `40/40` 全层 K-quant 融合算子反超 `UD-Q4_K_M`（短代码 `136.59` vs `128.02 tok/s`，11K 首轮 `2956.7 tok/s`），在 `"暴力熊神话破灭了吗"` 提问下同样直接命中 `BE@RBRICK（积木熊）`，且为 Strata 官方原生支持档位，仅比极限速度档 `UD-IQ4_XS`（`155.75 tok/s`）慢约 12% 并显著提升 4-bit 细节准确度。

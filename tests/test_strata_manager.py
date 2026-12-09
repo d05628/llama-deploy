@@ -80,6 +80,53 @@ class StrataManagerTests(unittest.TestCase):
                 self.assertEqual(manager.ModelLibrary.activate(gguf)["status"], "ok")
                 self.assertEqual(manager.parse_jsonc(manager.CONFIG_FILE)["server"]["engine"], "llama.cpp")
 
+    def test_qwen4_catalog_and_config_preserve_tuning_and_vram_reserve(self):
+        catalog = manager.get_source("strata", {})
+        gguf_rows = catalog.list_files(manager.STRATA_IQ4_REPO)
+        self.assertEqual(
+            [row["quant"] for row in gguf_rows],
+            ["UD-IQ4_XS", "UD-Q4_K_XL", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"],
+        )
+        defaults = manager.default_config()["server"]
+        for key in ("qwen4_drafting", "qwen4_effort", "qwen4_kv", "qwen4_ple", "qwen4_loop", "qwen4_multi_gpu"):
+            self.assertIn(key, defaults)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.jsonc"
+            cfg = manager.default_config()
+            cfg["server"]["qwen4_vram_reserve_mb"] = 1280
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            with patch.object(manager, "CONFIG_FILE", path), manager.http.server.ThreadingHTTPServer(
+                ("127.0.0.1", 0), manager.APIHandler
+            ) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                url = f"http://127.0.0.1:{server.server_port}"
+                try:
+                    html = urllib.request.urlopen(url + "/", timeout=5).read().decode("utf-8")
+                    self.assertIn("qwen4_vram_reserve_mb:oldServer.qwen4_vram_reserve_mb", html)
+                    updated_cfg = manager.parse_jsonc(path)
+                    updated_cfg["server"].update({
+                        "engine": "strata",
+                        "ctx_size": 262144,
+                        "qwen4_drafting": "on",
+                        "qwen4_effort": "high",
+                        "qwen4_kv": "int8",
+                        "qwen4_ple": "q4",
+                        "qwen4_loop": "off",
+                        "qwen4_multi_gpu": "off",
+                    })
+                    resp = self._json(url + "/api/config", updated_cfg)
+                    self.assertEqual(resp["status"], "ok")
+                    saved = manager.parse_jsonc(path)["server"]
+                    self.assertEqual(saved["qwen4_vram_reserve_mb"], 1280)
+                    self.assertEqual(saved["qwen4_kv"], "int8")
+                    self.assertEqual(saved["qwen4_multi_gpu"], "off")
+                    self.assertEqual(saved["ctx_size"], 262144)
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=2)
+
     @staticmethod
     def _json(url, data=None):
         body = None if data is None else json.dumps(data).encode("utf-8")

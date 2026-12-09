@@ -42,6 +42,7 @@ import unicodedata
 
 import agents
 import engines
+import smart_download
 import strata_engine
 import multi_gpu
 import urllib.error
@@ -132,12 +133,21 @@ def default_config():
             "github_mirror": "",
             "timeout": 300,
             "retries": 3,
+            "connections": 8,
+            "segment_mb": 32,
+            "reuse_local": True,
+            "verify_sha256": True,
         },
         "server": {
             "host": "0.0.0.0",
             "port": 8080,
             "engine": "llama.cpp",
             "qwen4_drafting": "auto",
+            "qwen4_effort": "auto",
+            "qwen4_kv": "auto",
+            "qwen4_ple": "q4",
+            "qwen4_loop": "off",
+            "qwen4_multi_gpu": "auto",
             "threads": 0,         # 0 = run.py 自动计算（物理核数）
             "ctx_size": 0,
             "enable_thinking": False,
@@ -855,6 +865,15 @@ STRATA_NATIVE_PACKS = {
     f"Qwen4-35B-A3B-{tier}.strata": (tier, weight_gb, vram_gb)
     for tier, weight_gb, vram_gb in (("Compact", 11.49, 12), ("Balanced", 22.64, 24), ("Ultra", 28.08, 32))
 }
+STRATA_GGUF_PACKS = (
+    ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "UD-IQ4_XS", 20.52, "约 20 GB 显存 · 16GB 卡混合池极速且高保真（KL 0.0207），支持图文与 MTP"),
+    ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "UD-Q4_K_XL", 24.72, "约 22 GB 显存 · Unsloth 默认高保真（KL 0.0153），含 K-quant 融合内核"),
+    ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", "UD-IQ3_XXS", 17.21, "约 16 GB 显存 · 12–16 GB 显卡全驻留（KL 0.0337），支持图文与 MTP"),
+    ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", "UD-Q5_K_XL", 27.84, "约 31 GB 显存 · 更高质量（KL 0.0128），PLE 为 Q5_1（15.4 GB）"),
+    ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", "UD-Q6_K_XL", 30.45, "约 48 GB 显存 · 接近无损（KL 0.0122），PLE 为 Q8_0（21.8 GB）"),
+    ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", "UD-Q8_K_XL", 40.53, "约 60 GB 显存 · 最高精度（KL 0.0120），PLE 为 Q8_0（21.8 GB）"),
+)
+STRATA_GGUF_FILES = {row[0].casefold(): row for row in STRATA_GGUF_PACKS}
 
 
 def configure_strata_qwen4(cfg: dict, filename: str) -> None:
@@ -869,9 +888,9 @@ def configure_strata_qwen4(cfg: dict, filename: str) -> None:
         repo_id=STRATA_NATIVE_REPO if native else STRATA_IQ4_REPO,
         source="huggingface", model_file=filename, mmproj_file="",
     )
-    for key in ("model_repo_file", "model_size", "model_download_url", "shard_files",
-                "shard_count", "shard_file_sizes", "shard_download_urls", "mmproj_repo_file",
-                "mmproj_size", "mmproj_download_url"):
+    for key in ("model_repo_file", "model_size", "model_sha256", "model_download_url", "shard_files",
+                "shard_count", "shard_file_sizes", "shard_file_hashes", "shard_download_urls",
+                "mmproj_repo_file", "mmproj_size", "mmproj_sha256", "mmproj_download_url"):
         model.pop(key, None)
     cfg.setdefault("server", {})["engine"] = "strata"
 
@@ -882,8 +901,8 @@ class StrataSource(ModelSource):
     def search(self, query: str, limit: int = 20) -> list:
         terms = re.findall(r"[a-z0-9]+", query.casefold())
         entries = (
-            (STRATA_NATIVE_REPO, "compact balanced ultra native strata"),
-            (STRATA_IQ4_REPO, "strata ud-iq4_xs"),
+            (STRATA_NATIVE_REPO, "compact balanced ultra native strata qwen4"),
+            (STRATA_IQ4_REPO, "strata ud-iq4_xs ud-q4_k_xl ud-iq3_xxs ud-q5_k_xl ud-q6_k_xl ud-q8_k_xl qwen4"),
         )
         return [
             {"id": repo, "author": repo.split("/")[0], "source": "strata", "tags": ["strata"]}
@@ -896,17 +915,43 @@ class StrataSource(ModelSource):
             return [
                 {"filename": filename, "quant": tier, "size_gb": weight_gb,
                  "strata_native": True,
-                 "strata_note": f"官方建议 {vram_gb} GB 显存 · 权重 {weight_gb:.2f} GB + PLE-Q4 11.52 GB"}
+                 "strata_note": f"官方建议 {vram_gb} GB 显存 · 权重 {weight_gb:.2f} GB + PLE-Q4 11.52 GB（支持 Loop 二次精思）"}
                 for filename, (tier, weight_gb, vram_gb) in STRATA_NATIVE_PACKS.items()
             ]
         if repo_id != STRATA_IQ4_REPO:
             return []
-        return [{
-            "filename": STRATA_IQ4_FILE,
-            "quant": "UD-IQ4_XS",
-            "shard_count": 2,
-            "strata_note": "Strata 0.2.28 支持图文输入，可设置 MTP 草稿加速",
-        }]
+        shared_iq4nl = (
+            "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+            11_520_258_240,
+            "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        )
+        known_shards = {
+            "UD-IQ4_XS": (20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c", shared_iq4nl),
+            "UD-Q4_K_XL": (24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8", shared_iq4nl),
+            "UD-IQ3_XXS": (17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb", shared_iq4nl),
+            "UD-Q5_K_XL": (27_838_636_640, "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a", ("Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf", 15_360_344_256, "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e")),
+            "UD-Q6_K_XL": (30_450_999_392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d", ("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")),
+            "UD-Q8_K_XL": (40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7", ("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")),
+        }
+        rows = []
+        for filename, quant, size_gb, note in STRATA_GGUF_PACKS:
+            info = known_shards.get(quant)
+            row = {
+                "filename": filename,
+                "quant": quant,
+                "size_gb": size_gb,
+                "shard_count": 2,
+                "strata_note": note,
+            }
+            if info:
+                s1_bytes, s1_sha, (s2_name, s2_bytes, s2_sha) = info
+                s2_local = filename.replace("-00001-", "-00002-")
+                row["size"] = s1_bytes + s2_bytes
+                row["shard_files"] = [filename, s2_local]
+                row["shard_file_sizes"] = {filename: s1_bytes, s2_local: s2_bytes, s2_name: s2_bytes}
+                row["shard_file_hashes"] = {filename: s1_sha, s2_local: s2_sha, s2_name: s2_sha}
+            rows.append(row)
+        return rows
 
 
 class HuggingFaceSource(ModelSource):
@@ -948,20 +993,28 @@ class HuggingFaceSource(ModelSource):
 
         siblings = data.get("siblings", [])
 
-        # 尝试 tree API 获取文件大小
+        # 尝试 tree API（recursive）获取文件大小与 SHA-256 指纹
         size_map = {}
-        try:
-            tree_url = f"{self.api_base}/api/models/{repo_id}/tree/main"
-            tree_data = self._fetch_json(tree_url)
-            if isinstance(tree_data, list):
-                for item in tree_data:
-                    if isinstance(item, dict):
-                        path = item.get("path", "")
-                        size = item.get("size", 0) or item.get("lfs", {}).get("size", 0) or 0
-                        if path and size:
-                            size_map[path] = size
-        except Exception:
-            pass
+        hash_map = {}
+        for suffix in ("tree/main?recursive=true", "tree/main"):
+            try:
+                tree_url = f"{self.api_base}/api/models/{repo_id}/{suffix}"
+                tree_data = self._fetch_json(tree_url)
+                if isinstance(tree_data, list):
+                    for item in tree_data:
+                        if isinstance(item, dict):
+                            path = item.get("path", "")
+                            lfs = item.get("lfs") or {}
+                            size = item.get("size", 0) or lfs.get("size", 0) or 0
+                            oid = (lfs.get("oid") or "").strip().lower()
+                            if path and size:
+                                size_map[path] = size
+                            if path and len(oid) == 64:
+                                hash_map[path] = oid
+                    if size_map or hash_map:
+                        break
+            except Exception:
+                continue
 
         # 解析所有 GGUF 文件
         raw_files = []
@@ -971,11 +1024,13 @@ class HuggingFaceSource(ModelSource):
             fname = sib.get("rfilename", "")
             if not fname.lower().endswith(".gguf"):
                 continue
-            size = size_map.get(fname, 0) or sib.get("size", 0) or 0
+            lfs = sib.get("lfs") or {}
+            size = size_map.get(fname, 0) or sib.get("size", 0) or lfs.get("size", 0) or 0
+            sha = hash_map.get(fname, "") or (lfs.get("oid") or "").strip().lower()
             quant = detect_quant(fname)
             is_mmproj = "mmproj" in fname.lower()
             raw_files.append({
-                "filename": fname, "size": size, "quant": quant,
+                "filename": fname, "size": size, "sha256": sha, "quant": quant,
                 "is_mmproj": is_mmproj,
             })
 
@@ -1015,6 +1070,7 @@ class HuggingFaceSource(ModelSource):
                 "size_gb": round(size / (1024**3), 2) if size else 0,
                 "quant": f["quant"],
                 "ram_estimate_gb": ram_est,
+                "sha256": f.get("sha256", ""),
                 "is_mmproj": f["is_mmproj"],
                 "is_shard": False,
                 "shard_count": 1,
@@ -1027,6 +1083,7 @@ class HuggingFaceSource(ModelSource):
             total_size = sum(s["size"] for s in group["shards"])
             shard_filenames = sorted([s["filename"] for s in group["shards"]])
             shard_file_sizes = {s["filename"]: s.get("size", 0) for s in group["shards"]}
+            shard_file_hashes = {s["filename"]: s.get("sha256", "") for s in group["shards"] if s.get("sha256")}
             shard_download_urls = {
                 name: f"{self.base}/{repo_id}/resolve/main/{name}"
                 for name in shard_filenames
@@ -1050,6 +1107,7 @@ class HuggingFaceSource(ModelSource):
                 "shard_count": total_expected,
                 "shard_files": shard_filenames,
                 "shard_file_sizes": shard_file_sizes,
+                "shard_file_hashes": shard_file_hashes,
                 "shard_download_urls": shard_download_urls,
                 "first_shard": first_shard,
                 "download_url": f"{self.base}/{repo_id}/resolve/main/{first_shard}",
@@ -1638,7 +1696,7 @@ class DeployManager:
         cfg = parse_jsonc(CONFIG_FILE) if CONFIG_FILE.exists() else default_config()
         filename = local_model_name(cfg.get("model", {}).get("model_file", ""))
         uses_strata = cfg.get("server", {}).get("engine") == "strata"
-        if filename in STRATA_NATIVE_PACKS or (uses_strata and strata_engine.is_qwen4_iq4(Path(filename))):
+        if filename in STRATA_NATIVE_PACKS or (uses_strata and strata_engine.is_qwen4_gguf(Path(filename))):
             return self._start_task(
                 [sys.executable, str(BASE_DIR / "strata_engine.py"), "prepare-qwen4"],
                 "正在准备 Strata Qwen4 权重和配套文件",
@@ -1997,7 +2055,7 @@ class DeployManager:
             "mmproj_deployed": mmproj_path is not None and mmproj_path.exists() and mmproj_path.stat().st_size > 1000,
             "mmproj_file": mmproj_file,
             "strata_qwen4": config.get("server", {}).get("engine") == "strata" and (
-                model_path.name in STRATA_NATIVE_PACKS or strata_engine.is_qwen4_iq4(model_path)
+                model_path.name in STRATA_NATIVE_PACKS or strata_engine.is_qwen4_gguf(model_path)
             ),
             "strata_vision_active": engine == "strata" and bool(ready.get("images")),
             "strata_context": ready.get("max_context") if engine == "strata" else None,
@@ -2154,7 +2212,7 @@ class ModelLibrary:
             return models
 
         for f in ModelLibrary.model_files():
-            qwen4 = strata_engine.is_qwen4_iq4(f)
+            qwen4 = strata_engine.is_qwen4_gguf(f)
             native = STRATA_NATIVE_PACKS.get(f.name)
             # 跳过 vision 子目录中的 mmproj 文件
             is_mmproj = "mmproj" in f.name.lower()
@@ -2206,7 +2264,7 @@ class ModelLibrary:
             if path.name in STRATA_NATIVE_PACKS:
                 yield path
             elif (path.suffix.casefold() == ".gguf"
-                  and name != "trunk40-ud-iq4_xs.gguf"
+                  and not name.startswith("trunk40")
                   and not name.startswith("qwen4-35b-a3b-ple-")
                   and not (name.startswith("qwen4-35b-a3b-") and "-00002-of-" in name)):
                 yield path
@@ -2227,7 +2285,7 @@ class ModelLibrary:
         mmproj_map = model_cfg.setdefault("mmproj_map", {})
         mmproj_bindings = model_cfg.setdefault("mmproj_bindings", {})
 
-        if not is_mmproj and (filename in STRATA_NATIVE_PACKS or strata_engine.is_qwen4_iq4(Path(filename))):
+        if not is_mmproj and (filename in STRATA_NATIVE_PACKS or strata_engine.is_qwen4_gguf(Path(filename))):
             configure_strata_qwen4(cfg, filename)
             save_config(cfg)
             return {"status": "ok", "message": f"✅ 已切换为: {filename}（Strata）"}
@@ -2251,7 +2309,7 @@ class ModelLibrary:
                 mmproj_map[old_repo] = old_mmproj
 
             previous = model_cfg.get("model_file", "")
-            if previous in STRATA_NATIVE_PACKS or strata_engine.is_qwen4_iq4(Path(previous)):
+            if previous in STRATA_NATIVE_PACKS or strata_engine.is_qwen4_gguf(Path(previous)):
                 cfg.setdefault("server", {})["engine"] = "llama.cpp"
             model_cfg["model_file"] = filename
             # 清除分片信息（激活单文件）
@@ -2386,9 +2444,15 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
             try:
                 source = get_source(src)
                 files = source.list_files(repo_id)
-                self._json_resp({"files": files, "repo_id": repo_id})
+                suggestions = []
+                if isinstance(files, list) and not (files and isinstance(files[0], dict) and files[0].get("error")):
+                    hw = get_system_info()
+                    files, suggestions = smart_download.DownloadAdvisor.annotate_repo_files(
+                        repo_id, files, smart_download.LocalBlobIndex(MODELS_DIR), hw=hw, source=src
+                    )
+                self._json_resp({"files": files, "suggestions": suggestions, "repo_id": repo_id})
             except Exception as e:
-                self._json_resp({"files": [], "repo_id": repo_id, "error": str(e)})
+                self._json_resp({"files": [], "suggestions": [], "repo_id": repo_id, "error": str(e)})
         elif path == "/api/recommend":
             info = get_system_info()
             cfg = parse_jsonc(CONFIG_FILE) if CONFIG_FILE.exists() else default_config()
@@ -2449,7 +2513,7 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
             resp_extra = {}
             filename = local_model_name(data.get("model_file", ""))
             if data.get("source") == "strata":
-                if filename not in STRATA_NATIVE_PACKS and filename.casefold() != STRATA_IQ4_FILE.casefold():
+                if filename not in STRATA_NATIVE_PACKS and filename.casefold() not in STRATA_GGUF_FILES:
                     self._json_resp({"status": "error", "message": "请选择已接入的 Strata 模型"})
                     return
                 configure_strata_qwen4(cfg, filename)
@@ -2458,7 +2522,7 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
                 return
             elif filename and (old_repo == STRATA_NATIVE_REPO or (
                     cfg.get("server", {}).get("engine") == "strata"
-                    and strata_engine.is_qwen4_iq4(Path(model_cfg.get("model_file", ""))))):
+                    and strata_engine.is_qwen4_gguf(Path(model_cfg.get("model_file", ""))))):
                 cfg.setdefault("server", {})["engine"] = "llama.cpp"
 
             # 保存当前 repo 的 mmproj 映射（切换前先记住）
@@ -2476,10 +2540,14 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
                 model_cfg["model_repo_file"] = remote_model_file
                 if "model_size" in data:
                     model_cfg["model_size"] = data.get("model_size", 0)
+                if "model_sha256" in data:
+                    model_cfg["model_sha256"] = data.get("model_sha256", "")
                 if "model_download_url" in data:
                     model_cfg["model_download_url"] = data.get("model_download_url", "")
                 if "shard_file_sizes" in data:
                     model_cfg["shard_file_sizes"] = data.get("shard_file_sizes", {})
+                if "shard_file_hashes" in data:
+                    model_cfg["shard_file_hashes"] = data.get("shard_file_hashes", {})
 
             # 视觉模块处理
             if data.get("bind_mmproj"):
@@ -2492,6 +2560,8 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
                 model_cfg["mmproj_repo_file"] = mmproj_remote
                 if "mmproj_size" in data:
                     model_cfg["mmproj_size"] = data.get("mmproj_size", 0)
+                if "mmproj_sha256" in data:
+                    model_cfg["mmproj_sha256"] = data.get("mmproj_sha256", "")
                 if "mmproj_download_url" in data:
                     model_cfg["mmproj_download_url"] = data.get("mmproj_download_url", "")
                 bound_mmproj = model_cfg["mmproj_file"]
@@ -2547,10 +2617,13 @@ class APIHandler(http.server.SimpleHTTPRequestHandler):
                 model_cfg["shard_count"] = data.get("shard_count", len(data["shard_files"]))
                 if "shard_download_urls" in data:
                     model_cfg["shard_download_urls"] = data.get("shard_download_urls", {})
+                if "shard_file_hashes" in data:
+                    model_cfg["shard_file_hashes"] = data.get("shard_file_hashes", {})
             elif "model_file" in data and "shard_files" not in data:
                 model_cfg.pop("shard_files", None)
                 model_cfg.pop("shard_count", None)
                 model_cfg.pop("shard_download_urls", None)
+                model_cfg.pop("shard_file_hashes", None)
 
             save_config(cfg)
             resp = {"status": "ok", "message": "模型配置已更新"}
@@ -2873,6 +2946,7 @@ a{color:var(--primary);text-decoration:none}
               ✅ 可同时勾选主模型+视觉模块一键下载
             </span>
           </div>
+          <div id="fileSuggestions" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(99,102,241,.08);border:1px solid rgba(99,102,241,.28);font-size:12px"></div>
           <div id="fileModalContent"></div>
           <div id="fileModalFooter" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
             <div id="selectedSummary" style="font-size:13px;color:var(--text2);margin-bottom:10px"></div>
@@ -2930,6 +3004,18 @@ a{color:var(--primary);text-decoration:none}
           <div class="form-group">
             <label class="form-label" for="cfg-github_mirror">GitHub 镜像</label>
             <input class="form-input" id="cfg-github_mirror" placeholder="可选；留空使用 GitHub 官方直链">
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-dl_connections">并发分段数 (Range 多线程)</label>
+            <input class="form-input" id="cfg-dl_connections" type="number" min="1" max="16" value="8">
+            <div class="form-hint">默认 8 线程并发断点下载；支持断点续传、尾段窃取与镜像自动切换</div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-dl_reuse_local">复用本地同指纹文件</label>
+            <select class="form-input" id="cfg-dl_reuse_local">
+              <option value="true">开启 — 自动硬链接跨版本共享分片 / mmproj（零流量、零额外占盘）</option>
+              <option value="false">关闭 — 每次均重新下载</option>
+            </select>
           </div>
         </div>
       </div>
@@ -3146,7 +3232,9 @@ a{color:var(--primary);text-decoration:none}
               <option value="llama.cpp">llama.cpp（所有模型）</option>
               <option value="strata">Strata（Flash-Next / Qwen4-35B-A3B）</option>
             </select>
-            <div class="form-hint">Qwen4-35B-A3B 支持原生 Compact、Balanced、Ultra 和 UD-IQ4_XS。UD-IQ4_XS 图文输入需要 Strata 0.2.28。首次启动会下载引擎和准备模型文件。</div>
+            <div class="form-hint">Qwen4-35B-A3B 支持原生 Compact、Balanced、Ultra 和 Unsloth GGUF 系列。首次启动会准备引擎和配套文件。</div>
+          </div>
+          <div class="form-group">
             <label class="form-label" for="cfg-qwen4_drafting">Qwen4 MTP 草稿加速</label>
             <select class="form-input" id="cfg-qwen4_drafting">
               <option value="auto">自动</option>
@@ -3154,6 +3242,45 @@ a{color:var(--primary);text-decoration:none}
               <option value="off">关闭</option>
             </select>
             <div class="form-hint">应用于 Strata 的 Qwen4 模型，保存后重启模型服务生效。</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label" for="cfg-qwen4_effort">Qwen4 思考强度（Effort）</label>
+            <select class="form-input" id="cfg-qwen4_effort">
+              <option value="auto">自动（跟随 enable_thinking）</option>
+              <option value="off">Off（直接回答）</option>
+              <option value="low">Low（轻量思考）</option>
+              <option value="high">High（标准深度思考）</option>
+              <option value="xhigh">X-High（极限推理）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-qwen4_kv">Qwen4 KV 缓存精度</label>
+            <select class="form-input" id="cfg-qwen4_kv">
+              <option value="auto">自动（≤256K 用 int8，&gt;256K 用 q4_0）</option>
+              <option value="int8">int8（高速且与 fp16 同质）</option>
+              <option value="q4_0">q4_0（超长上下文省一半显存）</option>
+              <option value="k8v4">k8v4（混合精度，适合原生档位）</option>
+              <option value="fp16">fp16（无压缩基准）</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label" for="cfg-qwen4_loop">Qwen4 Loop 二次思考（2 steps）</label>
+            <select class="form-input" id="cfg-qwen4_loop">
+              <option value="off">关闭（高速模式，保留 MTP）</option>
+              <option value="on">开启（高质量精思模式，需 147MB Loop 文件）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-qwen4_multi_gpu">Qwen4 多卡协同（GGUF）</label>
+            <select class="form-input" id="cfg-qwen4_multi_gpu">
+              <option value="auto">自动（按实测最优拓扑）</option>
+              <option value="off">单主卡优先（避免慢速 PCIe 副卡拖累）</option>
+              <option value="on">开启副卡协同（主卡 + Helper 分担专家）</option>
+            </select>
           </div>
         </div>
         <div class="form-row">
@@ -3557,6 +3684,8 @@ async function showFiles(repoId, source){
   if(sub) sub.textContent = '来源：' + source;
   document.getElementById('fileModalContent').innerHTML =
     '<div class="empty"><div class="loading"></div><br>加载文件列表...</div>';
+  var sugBox = document.getElementById('fileSuggestions');
+  if(sugBox){ sugBox.style.display='none'; sugBox.innerHTML=''; }
   var footer = document.getElementById('fileModalFooter');
   if(footer) footer.style.display = 'none';
 
@@ -3570,6 +3699,14 @@ async function showFiles(repoId, source){
     return;
   }
   _allFiles = (data.files||[]).filter(function(f){return f&&f.filename&&!f.error});
+  if(sugBox && data.suggestions && data.suggestions.length){
+    sugBox.innerHTML = '<div style="font-weight:600;margin-bottom:6px;color:var(--primary)">💡 智能下载与关联建议</div>' +
+      data.suggestions.map(function(s){
+        var btn = s.filename ? ' <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:11px" onclick="selectSuggestedFile('+escArg(s.filename)+')">一键勾选</button>' : '';
+        return '<div style="margin-top:4px;line-height:1.5">• <b>'+esc(s.title)+'</b>'+(s.detail?'：<span style="color:var(--text2)">'+esc(s.detail)+'</span>':'')+btn+'</div>';
+      }).join('');
+    sugBox.style.display = 'block';
+  }
   if(!_allFiles.length){
     document.getElementById('fileModalContent').innerHTML =
       '<div class="empty"><div class="icon">📭</div>未找到可用权重<br>'+
@@ -3667,6 +3804,16 @@ function renderFiles(files){
       compat = '<span class="tag tag-red">⚠️ 超出当前 GPU 权重预算 '+budget.toFixed(1)+'GB，请检查分配计划</span>';
     }
     var checkboxId = 'chk-' + f.filename.replace(/[^a-zA-Z0-9]/g,'_');
+    var reuseTag = '';
+    if(f.already_complete){
+      reuseTag = '<span class="tag tag-green">✅ 本地已完整就绪（零流量）</span>';
+    } else if(f.reusable_gb>0 || f.resumable_gb>0){
+      var parts = [];
+      if(f.reusable_gb>0) parts.push('复用 '+f.reusable_gb.toFixed(2)+'GB');
+      if(f.resumable_gb>0) parts.push('断点 '+f.resumable_gb.toFixed(2)+'GB');
+      reuseTag = '<span class="tag tag-green">♻️ '+parts.join(' + ')+' · 实需 '+Number(f.net_download_gb||0).toFixed(2)+'GB</span>';
+    }
+    var recTag = f.recommended ? '<span class="tag tag-blue">⭐ 推荐适配</span>' : '';
     return '<div class="model-card" style="cursor:default;'+(checked?'border-color:var(--primary);background:var(--primary-bg)':'')+'" id="card-'+checkboxId+'">'+
       '<div style="display:flex;align-items:flex-start;gap:10px">'+
         '<input type="checkbox" id="'+checkboxId+'" '+(checked?'checked':'')+
@@ -3676,6 +3823,7 @@ function renderFiles(files){
           '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'+
             '<span style="font-weight:600;word-break:break-all">'+(f.is_shard?'📦 ':'📄 ')+esc(f.filename)+'</span>'+
             (f.is_mmproj?'<span class="tag tag-blue">视觉模块</span>':'')+
+            recTag + reuseTag +
           '</div>'+
           '<div class="meta" style="margin-top:4px">'+
             (sizeGb&&!f.strata_native?'<span>📦 '+sizeGb.toFixed(2)+'GB</span>':'')+
@@ -3685,6 +3833,7 @@ function renderFiles(files){
           '<div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">'+
             '<span class="tag '+qColor+'" title="'+esc(qTip)+'">'+esc(f.quant)+'</span>'+
             (f.strata_note?'<span class="tag tag-blue">'+esc(f.strata_note)+'</span>':compat)+
+            (f.recommend_reason?'<span style="font-size:11px;color:var(--primary)">'+esc(f.recommend_reason)+'</span>':'')+
             (!f.strata_note&&f.quant&&QUANT_TIP[f.quant]?'<span style="font-size:11px;color:var(--text3)">'+esc(qTip)+'</span>':'')+
           '</div>'+
         '</div>'+
@@ -3697,6 +3846,12 @@ function toggleSelectByIndex(el, idx){
   var file = _visibleFiles[idx];
   if(!file){ return; }
   toggleSelect(el, file, !file.is_mmproj);
+}
+
+function selectSuggestedFile(filename){
+  var target = (_allFiles||[]).find(function(f){return f.filename===filename;});
+  if(!target) return;
+  toggleSelect({checked: true}, target, !target.is_mmproj);
 }
 
 function toggleSelect(el, file, isMain){
@@ -3774,6 +3929,7 @@ async function applySelectedFilesForDeploy(){
       mmproj_repo_file: mmproj.filename,
       mmproj_download_url: mmproj.download_url||'',
       mmproj_size: mmproj.size||0,
+      mmproj_sha256: mmproj.sha256||'',
       bind_mmproj: true,
     };
     await api('/api/config/model','POST',body);
@@ -3848,6 +4004,7 @@ async function selectFile(repoId, fileObj, source, skipClose){
     data.mmproj_repo_file = remoteMmproj;
     data.mmproj_download_url = fileObj.download_url||'';
     data.mmproj_size = fileObj.size||0;
+    data.mmproj_sha256 = fileObj.sha256||'';
     data.mmproj_use_xet = true;
     data.bind_mmproj = true;
   } else {
@@ -3859,12 +4016,14 @@ async function selectFile(repoId, fileObj, source, skipClose){
       data.shard_count = fileObj.shard_count;
       data.model_size = fileObj.size||0;
       data.shard_file_sizes = fileObj.shard_file_sizes||{};
+      data.shard_file_hashes = fileObj.shard_file_hashes||{};
       data.shard_download_urls = fileObj.shard_download_urls||{};
     } else {
       data.model_file = fileBaseName(fileObj.filename);
       data.model_repo_file = fileObj.filename;
       data.model_download_url = fileObj.download_url||'';
       data.model_size = fileObj.size||0;
+      data.model_sha256 = fileObj.sha256||'';
     }
     data.auto_match_mmproj = true;
   }
@@ -3992,6 +4151,8 @@ async function loadConfig(){
   setVal('cfg-repo_id',m.repo_id);setVal('cfg-model_file',m.model_file);
   setVal('cfg-mmproj_file',m.mmproj_file);setVal('cfg-hf_mirror',d.hf_mirror);
   setVal('cfg-github_mirror',d.github_mirror);setVal('cfg-port',s.port);
+  setVal('cfg-dl_connections',d.connections!=null?d.connections:8);
+  setVal('cfg-dl_reuse_local',d.reuse_local!==false?'true':'false');
   setVal('cfg-threads',s.threads);setVal('cfg-ctx_size',s.ctx_size!=null?s.ctx_size:0);
   setVal('cfg-reasoning_budget',s.reasoning_budget!=null?s.reasoning_budget:512);
   setVal('cfg-temperature',sp.temperature);setVal('cfg-top_k',sp.top_k);
@@ -4004,6 +4165,10 @@ async function loadConfig(){
   setVal('cfg-qwen38_preset',p.qwen38_preset||'off');
   setVal('cfg-engine',s.engine||'llama.cpp');
   setVal('cfg-qwen4_drafting',s.qwen4_drafting||'auto');
+  setVal('cfg-qwen4_effort',s.qwen4_effort||'auto');
+  setVal('cfg-qwen4_kv',s.qwen4_kv||'auto');
+  setVal('cfg-qwen4_loop',s.qwen4_loop||'off');
+  setVal('cfg-qwen4_multi_gpu',s.qwen4_multi_gpu||'auto');
   setVal('cfg-qwen38_moe_cache_mib',p.qwen38_moe_cache_mib!=null?p.qwen38_moe_cache_mib:0);
   renderPresets();
   var bk=document.getElementById('cfg-gpu_backend');if(bk)bk.value=g.backend||'auto';
@@ -4081,18 +4246,35 @@ async function saveConfig(){
   oldPerf.qwen38_preset=getVal('cfg-qwen38_preset')||'off';
   oldPerf.qwen38_moe_cache_mib=qwen38Cache;
   oldPerf.kv_unified=document.getElementById('cfg-kv_unified').classList.contains('on');
+  var oldServer=(currentConfig&&currentConfig.server)||{};
   var cfg={
     model:{repo_id:getVal('cfg-repo_id'),model_file:getVal('cfg-model_file'),
            mmproj_file:getVal('cfg-mmproj_file'),mmproj_use_xet:true,
+           model_sha256:oldModel.model_sha256||undefined,
+           mmproj_sha256:oldModel.mmproj_sha256||undefined,
            shard_files:oldModel.shard_files||undefined,shard_count:oldModel.shard_count||undefined,
-           shard_file_sizes:oldModel.shard_file_sizes||undefined,mmproj_map:oldModel.mmproj_map||{}},
-    download:{hf_mirror:getVal('cfg-hf_mirror'),github_mirror:getVal('cfg-github_mirror'),timeout:300,retries:3},
+           shard_file_sizes:oldModel.shard_file_sizes||undefined,
+           shard_file_hashes:oldModel.shard_file_hashes||undefined,
+           mmproj_map:oldModel.mmproj_map||{}},
+    download:{hf_mirror:getVal('cfg-hf_mirror'),github_mirror:getVal('cfg-github_mirror'),
+              timeout:300,retries:3,
+              connections:Math.max(1,Math.min(16,getNum('cfg-dl_connections',8))),
+              segment_mb:32,
+              reuse_local:getVal('cfg-dl_reuse_local')!=='false',
+              verify_sha256:true},
      server:{host:'0.0.0.0',port:serverPort,threads:getNum('cfg-threads',0),
              ctx_size:contextLength,
              enable_thinking:document.getElementById('cfg-thinking').classList.contains('on'),
              reasoning_budget:getNum('cfg-reasoning_budget',512),
              engine:getVal('cfg-engine')||'llama.cpp',
-             qwen4_drafting:getVal('cfg-qwen4_drafting')||'auto'},
+             qwen4_drafting:getVal('cfg-qwen4_drafting')||'auto',
+             qwen4_effort:getVal('cfg-qwen4_effort')||'auto',
+             qwen4_kv:getVal('cfg-qwen4_kv')||'auto',
+             qwen4_ple:oldServer.qwen4_ple||'q4',
+             qwen4_loop:getVal('cfg-qwen4_loop')||'off',
+             qwen4_multi_gpu:getVal('cfg-qwen4_multi_gpu')||'auto',
+             qwen4_conv_cache_mib:oldServer.qwen4_conv_cache_mib,
+             qwen4_vram_reserve_mb:oldServer.qwen4_vram_reserve_mb},
      compat:oldCompat,
      gpu:{backend:document.getElementById('cfg-gpu_backend').value||'auto',
          gpu_layers:getNum('cfg-gpu_layers',-1),

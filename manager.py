@@ -4513,6 +4513,12 @@ async function loadEngineInfo(){
     '</div>';
   var rb=document.getElementById('btnRollbackLlama');
   if(rb)rb.disabled=!r.previous;
+  var ub=document.getElementById('btnUpgradeLlama');
+  if(ub){
+    var upToDate=Boolean(r.current&&latest.build&&!r.update_available);
+    ub.disabled=upToDate;
+    ub.textContent=upToDate?'✅ 已是最新':'⬆️ 一键升级到最新';
+  }
 }
 
 var agentPollTimer=null,agentDefaultCwd='',agentNames={},activeSessionAgent='',agentSessionsCache=[];
@@ -4748,8 +4754,16 @@ async function loadStrataInfo(){
   var btn=document.getElementById('btnUpgradeStrata');
   var r=await api('/api/strata/info');
   if(!r||r.status==='error'){box.textContent='无法读取 Strata 信息';return}
-  if(!r.installed){box.innerHTML='<span class="form-hint">未安装</span>';if(btn)btn.disabled=true;return}
-  if(r.error){box.innerHTML='<span class="form-hint">'+esc(r.error)+'</span>';if(btn)btn.disabled=false;return}
+  if(!r.installed){
+    box.innerHTML='<span class="form-hint">未安装</span>';
+    if(btn){btn.disabled=true;btn.textContent='⬆️ 一键升级 Strata';}
+    return;
+  }
+  if(r.error){
+    box.innerHTML='<span class="form-hint">'+esc(r.error)+'</span>';
+    if(btn){btn.disabled=false;btn.textContent='⬆️ 尝试升级 Strata';}
+    return;
+  }
   var tag=r.update_available?' <span class="tag tag-green">可升级</span>':' <span class="tag tag-blue">已是最新</span>';
   var v=function(a,b){return esc(a||'未安装')+(b&&b!==a?' → '+esc(b):'')};
   box.innerHTML=
@@ -4759,7 +4773,10 @@ async function loadStrataInfo(){
     '<div class="form-group"><div class="form-label">控制程序</div><div style="font-weight:600">'+v(r.control,r.control_offered)+'</div></div>'+
     '<div class="form-group"><div class="form-label">状态</div><div style="font-weight:600">'+tag+'</div></div>'+
     '</div>';
-  if(btn)btn.disabled=false;
+  if(btn){
+    btn.disabled=!r.update_available;
+    btn.textContent=r.update_available?'⬆️ 一键升级 Strata':'✅ 已是最新';
+  }
 }
 
 async function upgradeStrata(){

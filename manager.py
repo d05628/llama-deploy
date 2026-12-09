@@ -1902,15 +1902,20 @@ class DeployManager:
             # Strata 首次启动要先下载引擎和约 5GB 的草稿层
             engine_kind = read_server_mode().get("engine")
             deadline = time.time() + (3600 if engine_kind == "strata" else 600)
+            missed_polls = 0
             while time.time() < deadline:
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/props", timeout=3) as resp:
                         props = json.loads(resp.read().decode("utf-8"))
                     break
                 except Exception:
-                    if not self.get_server_status().get("server_running"):
-                        log_hint = "engines/strata/logs/ 或 .strata-server.log" if engine_kind == "strata" else ".llama-server.log"
-                        raise RuntimeError(f"模型服务在加载过程中退出，请查看 {log_hint}")
+                    if self.get_server_status().get("server_running"):
+                        missed_polls = 0
+                    else:
+                        missed_polls += 1
+                        if missed_polls >= 3:
+                            log_hint = "engines/strata-home/Local/Strata/runtime/ 或 .llama-server.log" if engine_kind == "strata" else ".llama-server.log"
+                            raise RuntimeError(f"模型服务在加载过程中退出，请查看 {log_hint}")
                     time.sleep(2)
             if props is None:
                 raise RuntimeError("等待模型加载超时")
@@ -2151,7 +2156,7 @@ class DeployManager:
         mode = read_server_mode()
         if not running and mode.get("engine") == "strata":
             ready = strata_engine.status(int(mode.get("port") or 8080))
-            if ready or strata_engine.launcher_running(mode.get("pid")):
+            if ready or strata_engine.launcher_running(mode.get("pid")) or strata_engine.runtime_running():
                 running, engine, loading = True, "strata", not ready
         config = parse_jsonc(CONFIG_FILE) if CONFIG_FILE.exists() else {}
         ensure_compat_config(config)

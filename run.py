@@ -2033,7 +2033,7 @@ def strata_running(cfg: dict) -> bool:
     if mode.get("engine") != "strata":
         return False
     port = _safe_int(mode.get("port") or (cfg.get("server") or {}).get("port"), 8080)
-    return bool(strata_engine.status(port)) or strata_engine.launcher_running(mode.get("pid"))
+    return bool(strata_engine.status(port)) or strata_engine.launcher_running(mode.get("pid")) or strata_engine.runtime_running()
 
 
 def stop_strata(cfg: dict) -> bool:

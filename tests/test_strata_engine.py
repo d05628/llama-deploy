@@ -331,6 +331,19 @@ class Qwen4TuningTests(unittest.TestCase):
                 data_off = _json.loads(out.read_text(encoding="utf-8"))
                 self.assertEqual(data_off["reasoning_budget_tokens"], 0)
 
+    def test_runtime_running_detects_handed_over_strata_processes(self):
+        home = strata_engine.HOME_DIR
+        active = mock.Mock(stdout="\n".join([
+            f"{home}\\Local\\Strata\\components\\control\\0.1.78\\python\\python.exe -m strata_control.runtime --host x",
+            f"{home}\\Local\\Strata\\components\\shapes\\q4_lite\\strata.exe --serve --pack p",
+        ]))
+        unrelated = mock.Mock(stdout="python.exe manager.py\npython.exe worker.py\n")
+        with mock.patch.object(strata_engine.os, "name", "nt"):
+            with mock.patch("subprocess.run", return_value=active):
+                self.assertTrue(strata_engine.runtime_running())
+            with mock.patch("subprocess.run", return_value=unrelated):
+                self.assertFalse(strata_engine.runtime_running())
+
 
 if __name__ == "__main__":
     unittest.main()

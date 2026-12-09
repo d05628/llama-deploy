@@ -656,14 +656,47 @@ def launcher_running(pid: int) -> bool:
     if os.name == "nt":
         # Check the command line, not just "python": a reused PID must never make stop() kill another program.
         query = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", query],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", query],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
         return str(CONTROL_DIR / "strata.py").lower() in (r.stdout or "").lower()
     try:
         os.kill(pid, 0)
         return True
     except OSError:
         return False
+
+
+def runtime_running() -> bool:
+    """Detect active Strata runtime/server processes even after strata.py launcher handover exits."""
+    if os.name != "nt":
+        return False
+    ps = shutil.which("pwsh") or "powershell"
+    script = (
+        "Get-CimInstance Win32_Process "
+        "-Filter \"Name='python.exe' OR Name='strata.exe' OR Name='strata-q4-lite.exe'\" | "
+        "ForEach-Object { $_.CommandLine }"
+    )
+    try:
+        r = subprocess.run(
+            [ps, "-NoProfile", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    home_marker = str(HOME_DIR).lower()
+    markers = ("strata_control.runtime", "serve.server", "--serve")
+    for line in (r.stdout or "").splitlines():
+        low = line.lower()
+        if home_marker in low and any(m in low for m in markers):
+            return True
+    return False
 
 
 if __name__ == "__main__":

@@ -428,6 +428,35 @@ class ManagerAgentApiTests(unittest.TestCase):
                     server.shutdown()
                     thread.join(timeout=2)
 
+    def test_launch_worker_tolerates_transient_strata_handoff_before_props_ready(self):
+        import io
+        mgr = manager.DeployManager()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            work = base / "ws"
+            work.mkdir()
+            (base / "compat.py").write_text("", encoding="utf-8")
+            fake_props = mock.MagicMock()
+            fake_props.__enter__.return_value = io.BytesIO(b'{"n_ctx": 262144}')
+            fake_props.__exit__.return_value = False
+            statuses = iter([
+                {"server_running": False},
+                {"server_running": False},
+                {"server_running": True},
+            ])
+            with mock.patch.object(manager, "BASE_DIR", base), \
+                 mock.patch.object(manager, "CONFIG_FILE", base / "missing.jsonc"), \
+                 mock.patch.object(manager, "read_server_mode", return_value={"engine": "strata", "agent": True, "vision": False}), \
+                 mock.patch.object(mgr, "get_server_status", side_effect=lambda: next(statuses, {"server_running": True})), \
+                 mock.patch.object(mgr, "start_server", return_value={"status": "ok"}), \
+                 mock.patch.object(mgr, "_ensure_gateway_ready", return_value={"gateway_port": 11434, "gateway_model_alias": "local", "gateway_api_key": "k"}), \
+                 mock.patch.object(manager.urllib.request, "urlopen", side_effect=[OSError("loading"), fake_props]), \
+                 mock.patch.object(manager.time, "sleep"), \
+                 mock.patch.object(agents, "open_terminal") as open_term:
+                mgr._launch_agent_worker("codex", work, vision=False, resolved_shell="pwsh")
+            self.assertEqual(mgr.agent_state["state"], "opened")
+            open_term.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
